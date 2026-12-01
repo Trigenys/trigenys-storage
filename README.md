@@ -37,13 +37,13 @@ flowchart LR
   R --> G
 ```
 
-The Worker implements `POST /v1/uploads/authorize`, a signed `PUT /v1/uploads/{tenant}/{id}` and **public-only** `GET /v1/media/{tenant}/{id}`. Trusted applications must independently authorize end users before requesting a tenant upload intent; only metadata explicitly marked public can be read. See the [Worker v1 contract](backend/README.md).
+The Worker implements `POST /v1/uploads/authorize`, a signed `PUT /v1/uploads/{tenant}/{id}` and `GET /v1/media/{tenant}/{id}`. Trusted-backend uploads use the public WebP flow; configured Firebase end-user tenants additionally support private WebP ownership and owner/moderator reads with `private, no-store`. Trusted applications must independently authorize users before requesting an upload intent. See the [Worker v1 contract](backend/README.md).
 
 ## Capability maturity and constraints
 
 **Prototype implementation:** Worker code and test suites exist, whereas remote provisioning, secret configuration and Xeption production migration require separate deployment evidence. The original Node server is only the AppFactory bootstrap.
 
-**Important limitation:** Immutable public caching is unsuitable for assets that must later be revoked. Signed private reads, full quota enforcement, deletion and migration of historical Cloudinary media are future work. [Backend contract](backend/README.md) · [Worker source](backend/src/worker.ts).
+**Important limitation:** Immutable public caching is unsuitable for assets that must later be revoked. The source also implements Firebase-scoped private image reads, visibility changes, deletion and Cloudinary migration machinery. These are not evidence of a completed production rollout. General trusted-backend private document uploads/downloads (including PDF), application-specific access scopes, full quota enforcement and verified revocation of cached public media are not established. [Backend contract](backend/README.md) · [Worker source](backend/src/worker.ts).
 
 Reusable multi-tenant media storage for Trigenys applications. **Xeption is the first intended tenant; the service must be reusable by future apps without forks.**
 
