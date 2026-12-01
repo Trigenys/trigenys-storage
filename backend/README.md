@@ -44,7 +44,7 @@ Important: the secret is **not** a public application key. Xeption's Supabase Ed
 
 Error envelope: \`{"error":"MACHINE_READABLE_CODE"}\`, with 4xx for rejected client input/credentials and 503 for storage failures. Requesting the media endpoint returns relative URLs; convert them to absolute URLs using the **configured public Worker origin** at the trusted app boundary.
 
-**Note:** the present v1 supports public WebP images only. Private media, video, signed reads, domain allowlists, quota enforcement, tenant self-service and legacy migration are not implemented. Do not represent them as released.
+**Scope:** this preceding trusted-backend flow supports public WebP images. The separate Firebase end-user flow below implements private WebP ownership, authenticated owner/moderator reads, moderation and deletion in source; this is not a generic private document API. PDF/video uploads and trusted-backend private reads with application-defined authorization are not supported by the inspected Worker. Full quota enforcement and production migration completion remain unverified. Do not represent source capabilities as deployed without evidence.
 
 ## Existing Xeption media
 
@@ -72,7 +72,7 @@ npx wrangler deploy --config wrangler.production.jsonc --dry-run
 
 Public `GET /v1/media/{tenant}/{id}` responses use `Cache-Control: public, max-age=31536000, immutable`. The production Wrangler configuration enables `cache.enabled=true`, which enables **Workers Cache** in front of the Worker on `workers.dev` as well as custom domains. On a `HIT`, the Worker does not run and neither R2 nor D1 is queried. On a `MISS`, it runs and the image is cached. The cache is tiered and tied to Worker version by default; we deliberately do **not** enable cross-version caching. The cache key includes path and query, so new clients must not append arbitrary cache-busting parameters.
 
-The service adds `Cache-Tag` values `trigenys-storage`, `tenant-{tenant}` and `media-{tenant}-{id}` to support scoped invalidation before future deletion or privacy changes. A future delete endpoint **must purge the Worker cache first** (and consider browser caches, which may retain public immutable copies). Any media that may need revocation must never be served as immutable public content.
+The service adds `Cache-Tag` values `trigenys-storage`, `tenant-{tenant}` and `media-{tenant}-{id}` to support scoped invalidation before future deletion or privacy changes. The existing delete/visibility endpoints do not by themselves prove cache revocation; a production revocation workflow **must purge the relevant edge cache** (and consider browser caches, which may retain public immutable copies). Any media that may need revocation must never be served as immutable public content.
 
 Security: /health, authorization errors, missing media and all JSON API responses explicitly use `Cache-Control: no-store`; POST/PUT cannot be cached by Workers Cache. Never return private or authenticated images with public cache headers. Do not use `caches.default` here: it only reduces backend reads, not Worker invocations, and is region-local rather than tiered.
 
