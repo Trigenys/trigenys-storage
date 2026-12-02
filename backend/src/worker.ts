@@ -1,3 +1,4 @@
+import { privateDocuments } from "./privateDocuments.ts";
 import { runMigrationBatch } from "./migration.ts";
 import { bearer, isFirebaseConfig, isModerator, verifyFirebaseToken, type FirebaseAuthConfig, type FirebaseUser } from "./firebaseAuth.ts";
 
@@ -8,7 +9,7 @@ export interface DatabaseStatement {
 }
 export interface DatabaseBinding { prepare(sql: string): DatabaseStatement }
 export interface BucketBinding {
-  put(key: string, body: ArrayBuffer, options?: { httpMetadata?: { contentType: string } }): Promise<unknown>;
+  put(key: string, body: ArrayBuffer, options?: { httpMetadata?: { contentType: string }; onlyIf?: { etagDoesNotMatch: string }; sha256?: string }): Promise<unknown>;
   get(key: string): Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string }; size?: number } | null>;
   delete(key: string): Promise<void>;
 }
@@ -16,6 +17,8 @@ export interface Env {
   MEDIA_BUCKET: BucketBinding;
   DB: DatabaseBinding;
   TENANT_CONFIG_JSON?: string;
+  PRIVATE_DOCUMENTS_ENABLED?: string;
+  PRIVATE_DOCUMENT_SCOPES_JSON?: string;
   /** Non-secret tenant map, versioned in the Worker config: end-user (Firebase) tenants only. */
   END_USER_TENANTS_JSON?: string;
   TOKEN_SIGNING_SECRET?: string;
@@ -348,6 +351,7 @@ export default {
   },
   async fetch(request: Request,env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/v1/private-documents/")) return privateDocuments(request,env,{equalSecrets});
     if (request.method === "OPTIONS" && (url.pathname.startsWith("/v1/uploads/") || url.pathname.startsWith("/v1/media/"))) {
       return new Response(null,{status:204,headers:{
         "access-control-allow-origin":"*","access-control-allow-methods":"GET, POST, PUT, DELETE, OPTIONS",
