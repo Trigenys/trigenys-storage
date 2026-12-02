@@ -1,0 +1,16 @@
+# ST-02 — Hosted D1/R2 canary evidence (2026-12-02)
+
+Result: PASS. Source main 46915f270506e745a9bb835e9225dd15f9ab6ead, privateDocuments.ts Git blob 82ea15d57afca6f62cc0da9df154093abe9a5232, worker.ts blob 64b464cc1aabc80f2eb2ecfa1cbd12a60ef08ec1. Temporary resources named trigenys-storage-st02-canary-20261202-b8d5 created with explicit user authorization. Worker bound only to the new R2 bucket and D1 database. All 5 committed migration SQL files executed against hosted D1, plus a one-shot result table. No existing application data, credentials, production bindings or routes used.
+
+Scope: hosted Worker harness invoked the source privateDocuments module with TypeScript-only annotations stripped via targeted transformations and the extracted equalSecrets helper. Requests constructed inside Worker; actual D1 and R2 bindings, generated valid synthetic PDFs, independent org credentials. Not a full production bundle or end-to-end edge HTTP/cache test. External Worker URL initially returned 404, then reachable. First harness run failed on authenticated create because extracted equalSecrets depended on a missing TextEncoder global. Confirmed no D1 document rows or R2 objects; restored helper dependency and reran one-shot test using new path. Lesson: prefer bundled exact source and include helper dependencies; distinguish harness failure from product defect; persist test evidence independently of transient HTTP client.
+
+Verified persisted D1 report PASS:
+- 21/21 expected request/response statuses: anonymous denied 404; create 200; parallel retries 200/200; different content 409; authorized download 200; repeat download 200; wrong org credential 404; wrong org path 404; other school absent 404; bad SHA 422; invalid MIME 415; invalid PDF envelope 415; second organization create 200; cross-organization denied 404; revoke A 200; revoke A replay 200; revoked A read 404; revoked A write 409; revoke B 200; revoked B read 404.
+- Every module response asserted private, no-store and absence of CORS.
+- 2 D1 rows, both revoked; 2 R2 objects, 599 bytes each; both SHA-256 checks passed.
+- Direct hosted R2 conditional PUT against existing key returned null and preserved original hash.
+- Independent Cloudflare D1 query and R2 list confirmed results. Provider query confirmed served by primary.
+
+Cleanup: verified temporary resource ownership and exact test scope; deleted temporary Worker, precisely 2 synthetic objects, empty temporary bucket and temporary D1. Subsequent Worker/D1/R2 listings confirmed all absent. No permanent additional resources or production mutations. No billing measurement or zero-cost guarantee.
+
+Remaining gate: review and deploy exact full production Worker with private route disabled, reviewed additive migration and rollback plan, production credential management and opt-in. Verify actual edge cache rules/no-store with authorized synthetic production smoke tests and legacy media regression; no real pupil data. Existing local CI passed (46848134296), including full Worker and 21 local workerd HTTP checks. Hosted module proof is sufficient for the scoped ST-02 provider test, not general production security/availability certification. Upstream #16 remains open for remaining product requirements and production readiness.
