@@ -1,15 +1,20 @@
-// Smoke test for dedicated staging or explicitly isolated local Worker.
+// Smoke test for dedicated staging, isolated local Worker or explicitly approved production synthetic scope.
 // Node 24. Requires two distinct registered synthetic org credentials.
-// Does not provision, delete, or touch production. Leaves two revoked test objects.
+// Never provisions credentials or deletes objects; production mode requires a dedicated synthetic namespace.
 import assert from "node:assert/strict";
 import { randomUUID, createHash } from "node:crypto";
 const origin=process.env.STORAGE_CANARY_ORIGIN??"";
 const u=new URL(origin);
-const local=process.env.STORAGE_CANARY_MODE==="local-runtime";
+const mode=process.env.STORAGE_CANARY_MODE??"staging";
+assert.ok(["staging","local-runtime","production-synthetic"].includes(mode),"unsupported canary mode");
+const local=mode==="local-runtime", production=mode==="production-synthetic";
 if(local){
  assert.equal(u.protocol,"http:");
  assert.equal(u.hostname,"127.0.0.1");
  assert.ok(u.port,"explicit loopback port required");
+}else if(production){
+ assert.equal(u.origin,"https://trigenys-storage-api.lawrynnjennifer.workers.dev");
+ assert.equal(process.env.STORAGE_CANARY_PRODUCTION_APPROVAL,"approved-synthetic-only");
 }else{
  assert.match(u.hostname,/^trigenys-storage-staging-api\.[a-z0-9-]+\.workers\.dev$/);
  assert.equal(u.protocol,"https:");
@@ -22,7 +27,10 @@ const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 assert.ok(uuid.test(org)&&uuid.test(other)&&org!==other,"two distinct synthetic organizations required");
 assert.ok(a.length>=32&&b.length>=32&&a!==b,"distinct staging credentials required");
 const school=randomUUID(), id=randomUUID(), second=randomUUID();
-const path=(o=org,i=id,s=school)=>origin+"/v1/private-documents/storage-canary/"+o+"/"+s+"/"+i;
+const app=production?"st02-canary":"storage-canary";
+const path=(o=org,i=id,s=school)=>origin+"/v1/private-documents/"+app+"/"+o+"/"+s+"/"+i;
+// Emit only synthetic identifiers before requests so operators can reconcile exact fixtures after cancellation.
+if(production)console.log(JSON.stringify({event:"synthetic-fixture-scope",app,organizations:[org,other],school,documents:[id,second]}));
 function pdf(label){
  const stream="BT /F1 12 Tf 50 100 Td ("+label+") Tj ET\n";
  const objects=["<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Kids [3 0 R] /Count 1 >>","<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>","<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>","<< /Length "+Buffer.byteLength(stream)+" >>\nstream\n"+stream+"endstream"];
@@ -40,9 +48,10 @@ async function call(name,url,method,key,expected,body,headers={}){
  const data=Buffer.from(await r.arrayBuffer());
  assert.equal(r.status,expected,name+": unexpected status");
  assert.match(r.headers.get("cache-control")??"",/\bno-store\b/i,name+": no-store absent");
+ assert.match(r.headers.get("cache-control")??"",/\bprivate\b/i,name+": private absent");
  assert.notEqual((r.headers.get("cf-cache-status")??"").toUpperCase(),"HIT",name+": unexpected cache hit");
  assert.equal(r.headers.get("access-control-allow-origin"),null,name+": CORS");
- report.push({name,status:r.status});
+ report.push({name,status:r.status,cacheControl:r.headers.get("cache-control"),edgeCacheStatus:r.headers.get("cf-cache-status")});
  return {r,data};
 }
 try{
@@ -55,7 +64,9 @@ try{
  const downloaded=await call("authorized download",path(),"GET",a,200);
  assert.deepEqual(downloaded.data,bytes);assert.equal(downloaded.r.headers.get("content-type"),"application/pdf");
  assert.match(downloaded.r.headers.get("content-disposition")??"",/^attachment/);
- await call("repeat download uncached",path(),"GET",a,200);
+ const repeat=await call("repeat download uncached",path(),"GET",a,200);
+ assert.deepEqual(repeat.data,bytes);
+ if(production)await call("anonymous denied after authorized read",path(),"GET","",404);
  await call("different org credential denied",path(),"GET",b,404);
  await call("different organization scope denied",path(other),"GET",a,404);
  await call("different school document absent",path(org,id,randomUUID()),"GET",a,404);
@@ -70,12 +81,12 @@ try{
  await call("revoked A write denied",path(),"PUT",a,409,bytes);
  await call("revoke B",path(other,second)+"/revoke","POST",b,200);
  await call("revoked B download denied",path(other,second),"GET",b,404);
- console.log(JSON.stringify({result:"PASS",scope:local?"isolated local Worker HTTP contract":"isolated staging HTTP contract",checks:report,cleanup:"logical revocation only; synthetic objects retained"},null,2));
+ console.log(JSON.stringify({result:"PASS",scope:production?"production synthetic HTTP contract":local?"isolated local Worker HTTP contract":"isolated staging HTTP contract",checks:report,cleanup:"logical revocation only; synthetic objects retained"},null,2));
 }catch(e){
  // Best effort logical revocation, no deletion or raw error body/token logging.
  for(const [url,key] of [[path()+"/revoke",a],[path(other,second)+"/revoke",b]]){
   try{await fetch(url,{method:"POST",headers:{"x-document-secret":key},redirect:"error",signal:AbortSignal.timeout(10000)});}catch{}
  }
- console.error(JSON.stringify({result:"FAIL",checks:report,reason:e instanceof Error?e.name:"unknown",cleanup:"attempted logical revocation; verify staging tombstones"}));
+ console.error(JSON.stringify({result:"FAIL",checks:report,reason:e instanceof Error?e.name:"unknown",cleanup:"attempted logical revocation; verify exact synthetic tombstones"}));
  process.exitCode=1;
 }

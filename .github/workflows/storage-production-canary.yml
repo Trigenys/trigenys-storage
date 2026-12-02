@@ -1,0 +1,62 @@
+name: Storage production synthetic canary
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: Confirm reviewed synthetic production scope (never real school data)
+        required: true
+        type: choice
+        options:
+          - not-approved
+          - approved-synthetic-only
+permissions:
+  contents: read
+concurrency:
+  group: storage-production-synthetic-canary
+  cancel-in-progress: false
+jobs:
+  canary:
+    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'approved-synthetic-only'
+    runs-on: ubuntu-latest
+    environment: storage-production-canary
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Node runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: External HTTP production health and public media
+        env:
+          PUBLIC_WEBP_URL: ${{ vars.STORAGE_CANARY_PUBLIC_WEBP_URL }}
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          const origin='https://trigenys-storage-api.lawrynnjennifer.workers.dev';
+          const h=await fetch(origin+'/health',{redirect:'error',signal:AbortSignal.timeout(20000)});
+          assert.equal(h.status,200);
+          const health=await h.json();
+          assert.ok(health.status==='ok'&&health.tenantCredentialsConfigured&&health.tokenSigningConfigured);
+          console.log('PASS production health');
+          const u=new URL(process.env.PUBLIC_WEBP_URL||'');
+          assert.ok(u.origin===origin && /^\/v1\/media\/[a-z0-9-]+\/[a-zA-Z0-9_-]+$/.test(u.pathname) && !u.search && !u.hash,'reviewed existing public media URL required');
+          for(let i=0;i<2;i++){
+            const r=await fetch(u,{redirect:'error',signal:AbortSignal.timeout(20000)});
+            assert.equal(r.status,200);
+            assert.equal(r.headers.get('content-type'),'image/webp');
+            assert.ok((await r.arrayBuffer()).byteLength>0);
+            console.log(JSON.stringify({check:'public WebP',status:r.status,cacheControl:r.headers.get('cache-control'),edgeCacheStatus:r.headers.get('cf-cache-status')}));
+          }
+          JS
+      - name: Authenticated private PDF contract and cache
+        working-directory: backend
+        env:
+          STORAGE_CANARY_MODE: production-synthetic
+          STORAGE_CANARY_CONFIRM: isolated-synthetic-only
+          STORAGE_CANARY_PRODUCTION_APPROVAL: ${{ inputs.confirmation }}
+          STORAGE_CANARY_ORIGIN: https://trigenys-storage-api.lawrynnjennifer.workers.dev
+          STORAGE_CANARY_ORG_A: ${{ vars.STORAGE_CANARY_ORG_A }}
+          STORAGE_CANARY_ORG_B: ${{ vars.STORAGE_CANARY_ORG_B }}
+          STORAGE_CANARY_SECRET_A: ${{ secrets.STORAGE_CANARY_SECRET_A }}
+          STORAGE_CANARY_SECRET_B: ${{ secrets.STORAGE_CANARY_SECRET_B }}
+        run: node scripts/private-document-canary.mjs
