@@ -24,6 +24,10 @@ jobs:
       - name: Validate Worker
         working-directory: backend
         run: npm install --ignore-scripts --no-audit --no-fund && npm run check
+      - name: Isolated local Worker D1/R2 HTTP canary
+        timeout-minutes: 5
+        working-directory: backend
+        run: node scripts/private-document-local.mjs
       - name: Wrangler dry run
         working-directory: backend
         run: npx wrangler deploy --config wrangler.production.jsonc --dry-run
