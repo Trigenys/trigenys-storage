@@ -1,0 +1,12 @@
+# ST-02 — Cloudflare staging gate
+
+PR #17 merged at 28dd58fc after successful full Worker CI 46845944223 (Node 24 typecheck, all tests, Wrangler dry-run). No production deployment or activation. Existing Storage production serves other clients. Read-only inventory 2026-12-02 found no dedicated Storage staging Worker, registry or R2 bucket. No reuse of production bindings, unrelated staging resources or consumer data.
+
+## Required isolated environment
+Obtain approval for dedicated staging resources: Worker trigenys-storage-staging-api, private R2 bucket trigenys-storage-staging-media, D1 trigenys-storage-staging-registry. Confirm quotas/billing and reviewed resource ownership before creation. Use same merged Worker source and migrations 0001..0005 with isolated configuration; no production bindings, secrets, routing, migration sources, cron or data. Provision two unique synthetic organization credentials under app storage-canary via secret management, enable PRIVATE_DOCUMENTS_ENABLED only there. Verify resource IDs, binding isolation, private bucket and disabled unrelated integrations. Do not log credentials. No provisioning script that auto-creates or mutates production.
+
+## Run
+From backend, Node 24: node scripts/private-document-canary.mjs
+Required environment: STORAGE_CANARY_ORIGIN (exact HTTPS staging workers.dev origin), STORAGE_CANARY_CONFIRM=isolated-synthetic-only, STORAGE_CANARY_ORG_A/B and STORAGE_CANARY_SECRET_A/B. Set credentials via secret manager, not command-line arguments or source. Script refuses non-staging origins and uses two generated valid synthetic PDFs, bounded request timeout and unique doc/school UUIDs. Tests HTTP round-trip, parallel replay, changed bytes, cross-org denial, wrong school lookup, checksum/MIME/envelope rejection, no-store, and revocation. Emits only check names/statuses, leaves synthetic revoked objects; no automated deletion. No claim of actual R2/D1 correctness without reviewing staging D1 rows and R2 object count/hash under exact scope. Additional checks: primary D1 reads, real conditional PUT semantics, lost acknowledgement recovery, concurrent revoke race, rate/size bounds, private cache bypass, credential rotation. Run existing WebP/Firebase canary with independent synthetic fixtures before release. Do not enable production until these gates and approved rollback/migration review.
+
+Script prepared, not executed. Production schema, flag and credentials untouched. ST-02 remains partial.
