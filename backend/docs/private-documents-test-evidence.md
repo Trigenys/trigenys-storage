@@ -1,0 +1,11 @@
+# ST-02 local test evidence — 2026-12-02
+Exact blobs copied from GitHub; git hash-object verified:
+- Storage backend/src/privateDocuments.ts: 82ea15d57afca6f62cc0da9df154093abe9a5232
+- Storage backend/test/privateDocuments.test.ts: b3b5cfe9cce313577fad974cd14ddd26125e03f9
+- Storage backend/migrations/0005_private_document.sql: 7910d856f1757ca6b64667792a2f73a41e1ea05c
+- SchoolOS tooling/poc/storage/private-storage.ts: d4fe3ad15a638378984b9c082f538f730e608eb6
+- SchoolOS tooling/poc/storage/private-storage.test.ts: e92c9b0609a6e414f14e19a493a3e7ddaf9549db
+
+Node 22.16.0, TypeScript 5.8.3, node --experimental-transform-types --test. SchoolOS tests 2/2 pass against injected fake fetch. Storage module tests 4/4 pass against real in-memory node:sqlite migration and fake conditional R2. A minimal local route harness substituted worker.ts, using its equalSecrets logic and delegating to exact privateDocuments.ts. One additional local consumer-to-module test passed (put, replay, download, status, revoke, denial). 7/7 total, isolated scope; typecheck of adapter and isolated module passed. PDF fixtures test envelope only, not complete PDF syntax or malicious-file safety. Full Worker suite and legacy WebP/Firebase regression not run, no real D1/R2 semantics tested, no Node24 full project typecheck. GitHub DNS unavailable in local container, so no clone/dependency installation. No CI dispatched.
+
+Cloudflare read-only inventory confirmed one Storage Worker (trigenys-storage-api), one Storage D1 registry and one Storage R2 media bucket. No dedicated Storage staging resource found. Production Worker does not have PRIVATE_DOCUMENTS_ENABLED or PRIVATE_DOCUMENT_SCOPES_JSON configured. No credentials read or written; no production mutation. Do not exercise the candidate on existing consumer data. Release gates: full backend check and compatibility test, approved isolated Worker/D1/R2 environment with synthetic valid PDFs and separate credentials, real conditional-write/revoke/cache/negative-scope checks, reviewed additive migration, rollback flag, then deployment/opt-in. No production or paid resource creation approved in this increment. ST-02 remains partial, do not equate local checks with operational integration.

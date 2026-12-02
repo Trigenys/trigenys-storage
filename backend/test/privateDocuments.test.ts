@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import worker,{type Env} from "../src/worker.ts";
+
+const org="00000000-0000-4000-8000-000000000001",other="00000000-0000-4000-8000-000000000002";
+const school="00000000-0000-4000-8000-000000000011",doc="00000000-0000-4000-8000-000000000021";
+const secret="fixture-document-secret-alpha-0123456789",beta="fixture-document-secret-beta-01234567890";
+const pdf=()=>new TextEncoder().encode("%PDF-1.7\nsynthetic fixture, not a real document\n%%EOF\n");
+async function sha(b:Uint8Array){return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",b as Uint8Array<ArrayBuffer>)),x=>x.toString(16).padStart(2,"0")).join("");}
+function setup(){
+ const db=new DatabaseSync(":memory:");
+ db.exec(readFileSync(new URL("../migrations/0005_private_document.sql",import.meta.url),"utf8"));
+ const objects=new Map<string,ArrayBuffer>();let failOnce=false,puts=0;
+ const env:Env={
+  PRIVATE_DOCUMENTS_ENABLED:"true",
+  PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({["alpha:"+org]:{secret,maxBytes:256},["alpha:"+other]:{secret:beta,maxBytes:256}}),
+  DB:{prepare(sql){
+   let args:string[]=[];
+   const s={bind(...values:unknown[]){args=values as string[];return s;},
+    async first<T>(){return (db.prepare(sql).get(...args)??null) as T|null;},
+    async run(){return {meta:{changes:Number(db.prepare(sql).run(...args).changes)}};}};
+   return s;
+  }},
+  MEDIA_BUCKET:{
+   async put(key,bytes,options){
+    assert.equal(options?.onlyIf?.etagDoesNotMatch,"*");
+    if(objects.has(key))return null;
+    objects.set(key,bytes.slice(0));puts++;
+    if(failOnce){failOnce=false;throw Error("lost acknowledgement");}
+    return {};
+   },
+   async get(key){const b=objects.get(key);return b?{body:new Response(b).body!,size:b.byteLength}:null;},
+   async delete(){throw Error("unexpected delete");}
+  }
+ };
+ const path=(organization=org,id=doc,establishment=school,app="alpha")=>"https://storage.test/v1/private-documents/"+app+"/"+organization+"/"+establishment+"/"+id;
+ const call=(url=path(),method="GET",headers:Record<string,string>={},body?:Uint8Array)=>worker.fetch(new Request(url,{method,headers:{"x-document-secret":secret,...headers},body:body as Uint8Array<ArrayBuffer>|undefined}),env);
+ const put=async(b=pdf(),url=path(),headers:Record<string,string>={})=>call(url,"PUT",{"content-type":"application/pdf","x-content-sha256":await sha(b),...headers},b);
+ return {env,objects,path,call,put,fail:()=>{failOnce=true;},puts:()=>puts,close:()=>db.close()};
+}
+test("private generated PDFs are opt-in, scoped, immutable and never publicly cached",async()=>{
+ const s=setup();try{
+  s.env.PRIVATE_DOCUMENTS_ENABLED="false";assert.equal((await s.put()).status,404);
+  s.env.PRIVATE_DOCUMENTS_ENABLED="true";assert.equal((await s.put()).status,200);
+  assert.equal((await s.put()).status,200);assert.equal(s.puts(),1);
+  const result=await s.call();assert.equal(result.status,200);
+  assert.equal(result.headers.get("cache-control"),"private, no-store");
+  assert.equal(result.headers.get("access-control-allow-origin"),null);
+  assert.equal(result.headers.get("content-disposition"),'attachment; filename="document.pdf"');
+  assert.deepEqual(new Uint8Array(await result.arrayBuffer()),pdf());
+  assert.equal((await s.call(s.path(other))).status,404);
+  assert.equal((await s.call(s.path(),"GET",{"x-document-secret":beta})).status,404);
+  assert.equal((await s.call(s.path(org,doc,school,"beta"))).status,404);
+  assert.equal((await s.call(s.path(),"GET",{"origin":"https://browser.test"})).status,403);
+  assert.equal((await s.call(s.path()+"?token=x")).status,404);
+  const changed=new TextEncoder().encode("%PDF-1.7\nchanged fixture\n%%EOF\n");
+  assert.equal((await s.put(changed)).status,409);
+  const revoked=await s.call(s.path()+"/revoke","POST");assert.equal(revoked.status,200);
+  assert.equal((await s.call()).status,404);assert.equal((await s.put()).status,409);
+  assert.equal((await s.call(s.path()+"/revoke","POST")).status,200);
+  assert.equal(s.objects.size,1);
+ }finally{s.close();}
+});
+test("retry after lost acknowledgement reconciles exact immutable object",async()=>{
+ const s=setup();try{
+  s.fail();assert.equal((await s.put()).status,503);
+  const pending=await s.call(s.path()+"/status");
+  assert.equal((await pending.json() as {state:string}).state,"pending");
+  assert.equal((await s.call()).status,404);
+  assert.equal((await s.put()).status,200);assert.equal(s.puts(),1);
+  const result=await s.call();assert.equal(result.status,200);await result.arrayBuffer();
+ }finally{s.close();}
+});
+test("invalid content, checksum, size and shared credentials fail closed",async()=>{
+ const s=setup();try{
+  assert.equal((await s.put(pdf(),s.path(),{"content-type":"image/webp"})).status,415);
+  assert.equal((await s.put(new TextEncoder().encode("not pdf"))).status,415);
+  assert.equal((await s.put(pdf(),s.path(),{"x-content-sha256":"a".repeat(64)})).status,422);
+  assert.equal((await s.put(new Uint8Array(257))).status,413);
+  assert.equal(s.objects.size,0);
+  s.env.PRIVATE_DOCUMENT_SCOPES_JSON=JSON.stringify({["alpha:"+org]:{secret,maxBytes:256},["alpha:"+other]:{secret,maxBytes:256}});
+  assert.equal((await s.put()).status,404);
+ }finally{s.close();}
+});
+test("parallel retries converge, missing or tampered stored bytes fail closed",async()=>{
+ const s=setup();try{
+  const replies=await Promise.all([s.put(),s.put()]);
+  assert.deepEqual(replies.map(x=>x.status),[200,200]);assert.equal(s.puts(),1);
+  const k=[...s.objects.keys()][0];const b=s.objects.get(k)!;new Uint8Array(b)[10]^=1;
+  assert.equal((await s.call()).status,503);
+  s.objects.delete(k);assert.equal((await s.call()).status,503);
+ }finally{s.close();}
+});

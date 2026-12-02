@@ -117,3 +117,6 @@ For applications without a trusted backend (static Firebase Hosting sites), a te
 - Cache caveat: published media are cached with `publicCacheControl` (bounded, e.g. 24 h). A withdrawn or deleted public image may stay in edge/browser caches until it expires; purge by tag would require a Cloudflare API token (future work).
 
 Firebase tenants hold no secret, so they can also be declared in the non-secret Worker variable `END_USER_TENANTS_JSON` (versioned in `wrangler.production.jsonc`, same shape). Entries there are ignored if they contain `secret`, lack a valid `auth` block, or reuse a tenant name from `TENANT_CONFIG_JSON`, so secret tenants can never be overridden or downgraded.
+
+## Private generated PDF API — candidate
+See [ST-02 private document contract](docs/private-documents-v1.md). Separate server-only opt-in route and additive migration 0005; the earlier trusted-backend public WebP and Firebase contracts remain unchanged. Not deployed/validated; arbitrary user uploads, deletion and quota enforcement remain outside this increment.
