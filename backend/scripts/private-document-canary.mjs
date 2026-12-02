@@ -1,12 +1,19 @@
-// Live smoke test for the dedicated Storage staging Worker only.
+// Smoke test for dedicated staging or explicitly isolated local Worker.
 // Node 24. Requires two distinct registered synthetic org credentials.
 // Does not provision, delete, or touch production. Leaves two revoked test objects.
 import assert from "node:assert/strict";
 import { randomUUID, createHash } from "node:crypto";
 const origin=process.env.STORAGE_CANARY_ORIGIN??"";
 const u=new URL(origin);
-assert.match(u.hostname,/^trigenys-storage-staging-api\.[a-z0-9-]+\.workers\.dev$/);
-assert.equal(u.protocol,"https:");
+const local=process.env.STORAGE_CANARY_MODE==="local-runtime";
+if(local){
+ assert.equal(u.protocol,"http:");
+ assert.equal(u.hostname,"127.0.0.1");
+ assert.ok(u.port,"explicit loopback port required");
+}else{
+ assert.match(u.hostname,/^trigenys-storage-staging-api\.[a-z0-9-]+\.workers\.dev$/);
+ assert.equal(u.protocol,"https:");
+}
 assert.equal(u.origin,origin);
 assert.equal(process.env.STORAGE_CANARY_CONFIRM,"isolated-synthetic-only");
 const org=process.env.STORAGE_CANARY_ORG_A??"", other=process.env.STORAGE_CANARY_ORG_B??"";
@@ -63,7 +70,7 @@ try{
  await call("revoked A write denied",path(),"PUT",a,409,bytes);
  await call("revoke B",path(other,second)+"/revoke","POST",b,200);
  await call("revoked B download denied",path(other,second),"GET",b,404);
- console.log(JSON.stringify({result:"PASS",scope:"isolated staging HTTP contract",checks:report,cleanup:"logical revocation only; synthetic objects retained"},null,2));
+ console.log(JSON.stringify({result:"PASS",scope:local?"isolated local Worker HTTP contract":"isolated staging HTTP contract",checks:report,cleanup:"logical revocation only; synthetic objects retained"},null,2));
 }catch(e){
  // Best effort logical revocation, no deletion or raw error body/token logging.
  for(const [url,key] of [[path()+"/revoke",a],[path(other,second)+"/revoke",b]]){
