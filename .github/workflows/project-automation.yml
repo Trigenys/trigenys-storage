@@ -6,7 +6,7 @@ on:
   pull_request_target:
     types: [opened, reopened, ready_for_review, closed]
   workflow_run:
-    workflows: [CI]
+    workflows: [Storage Worker CI]
     types: [completed]
     branches: [main]
   workflow_dispatch:

@@ -3,12 +3,28 @@ on:
   push:
     branches: [main]
     paths:
+      - "src/**"
+      - "test/**"
+      - "package.json"
+      - "tsconfig.json"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/project-automation.yml"
+      - ".github/issue-reconciliation-policy.json"
+      - ".appfactory/reconciliation/**"
       - "backend/**"
       - "clients/**"
       - ".github/workflows/backend-ci.yml"
   pull_request:
     branches: [main]
     paths:
+      - "src/**"
+      - "test/**"
+      - "package.json"
+      - "tsconfig.json"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/project-automation.yml"
+      - ".github/issue-reconciliation-policy.json"
+      - ".appfactory/reconciliation/**"
       - "backend/**"
       - "clients/**"
       - ".github/workflows/backend-ci.yml"
@@ -23,6 +39,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Validate shared TypeScript library
+        run: npm install --ignore-scripts --no-audit --no-fund && npm run check
       - name: Validate Worker
         working-directory: backend
         run: npm install --ignore-scripts --no-audit --no-fund && npm run check
