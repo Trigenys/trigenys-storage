@@ -2,7 +2,7 @@
 // No cloud credentials, remote bindings, deploy, production config or real data.
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
-import {randomUUID,randomBytes} from "node:crypto";
+import {randomUUID,randomBytes,createHash} from "node:crypto";
 import {mkdtemp,writeFile,rm} from "node:fs/promises";
 import {createServer} from "node:net";
 import {fileURLToPath} from "node:url";
@@ -19,6 +19,8 @@ for(const k of ["PATH","HOME","USERPROFILE","SYSTEMROOT","TEMP","TMP","TMPDIR","
 }
 cleanEnv.CI="true";cleanEnv.WRANGLER_SEND_METRICS="false";
 const orgA=randomUUID(),orgB=randomUUID();
+const backupSecret=randomBytes(32).toString("hex"), otherSecret=randomBytes(32).toString("hex");
+const grant=(secret)=>({transportSecretSha256:createHash("sha256").update(secret).digest("hex"),maxBytes:64*1024*1024,maxObjects:1000,maxObjectBytes:32*1024*1024,mode:"append-only"});
 const secretA=randomBytes(32).toString("hex"),secretB=randomBytes(32).toString("hex");
 let server;
 function run(command,args,env,timeout,stdio="ignore"){
@@ -44,7 +46,7 @@ try{
   compatibility_date:"2026-10-01",workers_dev:false,
   d1_databases:[{binding:"DB",database_name:"storage-local-canary",database_id:"00000000-0000-4000-8000-000000000001",migrations_dir:path.join(backend,"migrations")}],
   r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"storage-local-canary"}],
-  vars:{PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
+  vars:{BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(backupSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
    ["storage-canary:"+orgA]:{secret:secretA,maxBytes:8388608},
    ["storage-canary:"+orgB]:{secret:secretB,maxBytes:8388608}
   })},triggers:{crons:[]}
@@ -65,6 +67,31 @@ try{
   ...cleanEnv,STORAGE_CANARY_MODE:"local-runtime",STORAGE_CANARY_CONFIRM:"isolated-synthetic-only",STORAGE_CANARY_ORIGIN:origin,
   STORAGE_CANARY_ORG_A:orgA,STORAGE_CANARY_ORG_B:orgB,STORAGE_CANARY_SECRET_A:secretA,STORAGE_CANARY_SECRET_B:secretB
  },120000,"inherit");
+ // Real Restic client against the same isolated workerd/R2/D1 runtime.
+ const repo=origin+"/v1/backup-repositories/fixture-a/daily/";
+ const env={...cleanEnv,RESTIC_REPOSITORY:"rest:"+repo,RESTIC_REST_USERNAME:"fixture-a",RESTIC_REST_PASSWORD:backupSecret,RESTIC_PASSWORD:randomBytes(32).toString("hex"),RESTIC_CACHE_DIR:path.join(tmp,"restic-cache")};
+ const input=path.join(tmp,"input.bin"),output=path.join(tmp,"restore");
+ await writeFile(input,randomBytes(1024*1024));
+ await run("restic",["init"],env,60000,"inherit");
+ await run("restic",["backup",input],env,60000,"inherit");
+ await run("restic",["check","--read-data"],env,60000,"inherit");
+ await run("restic",["restore","latest","--target",output],env,60000,"inherit");
+ const {readFile,chmod}=await import("node:fs/promises");
+ assert.deepEqual(await readFile(path.join(output,input)),await readFile(input));
+ const auth="Basic "+Buffer.from("fixture-a:"+backupSecret).toString("base64");
+ const wrong=await fetch(origin+"/v1/backup-repositories/fixture-b/daily/config",{headers:{authorization:auth}});assert.equal(wrong.status,401);
+ const cfg=await fetch(repo+"config",{headers:{authorization:auth}});assert.equal(cfg.status,200);const raw=await cfg.arrayBuffer();
+ const range=await fetch(repo+"config",{headers:{authorization:auth,range:"bytes=0-7"}});assert.equal(range.status,206);assert.deepEqual(new Uint8Array(await range.arrayBuffer()),new Uint8Array(raw.slice(0,8)));
+ const retry=await fetch(repo+"config",{method:"POST",headers:{authorization:auth},body:raw});assert.equal(retry.status,200);
+ const overwrite=await fetch(repo+"config",{method:"POST",headers:{authorization:auth},body:Buffer.from("different")});assert.equal(overwrite.status,409);
+ assert.equal((await fetch(repo,{method:"DELETE",headers:{authorization:auth}})).status,403);
+ assert.equal((await fetch(repo+"config",{method:"DELETE",headers:{authorization:auth}})).status,403);
+ // Exercise the shared client itself against the same real repository, not another implementation.
+ const transport=path.join(tmp,"transport-password"),password=path.join(tmp,"repository-password"),sharedConfig=path.join(tmp,"backup-config.json");
+ await writeFile(transport,backupSecret+"\n",{mode:0o600});await writeFile(password,env.RESTIC_PASSWORD+"\n",{mode:0o600});
+ await chmod(input,0o600);
+ await run("python3",["-c","import importlib.util,os,sys,json,shutil,hashlib; from pathlib import Path; q=Path(sys.argv[1]); exe=Path(shutil.which('restic')).resolve(); p=Path(sys.argv[2]); d=dict(schema=1,origin=sys.argv[3],tenant='fixture-a',repository='daily',resticBinary=str(exe),resticSha256=hashlib.sha256(exe.read_bytes()).hexdigest(),transportPasswordFile=sys.argv[4],repositoryPasswordFile=sys.argv[5]); p.write_text(json.dumps(d)); p.chmod(0o600); spec=importlib.util.spec_from_file_location('backup',q); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); exe,env,_=m.config(p,fixture=True); r=m.backup(exe,env,[Path(sys.argv[6])],'shared-client',full_check=True); assert r['byteRoundTrip']; print('PASS shared backup client against real Restic REST')",path.resolve(backend,"../clients/restic-backup.py"),sharedConfig,origin,transport,password,input],cleanEnv,120000,"inherit");
+ console.log("PASS real Restic init/backup/check/restore, isolation, ranges and immutable retry");
  console.log("PASS local workerd/D1/R2 HTTP canary (emulators, not hosted Cloudflare)");
 }finally{
  if(server){const exited=new Promise(res=>{if(server.exitCode!==null)res();else server.once("exit",res);});stop(server);await Promise.race([exited,delay(2000)]);}

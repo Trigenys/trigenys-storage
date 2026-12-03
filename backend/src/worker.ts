@@ -1,3 +1,4 @@
+import { backupRepositories } from "./backupRepositories.ts";
 import { privateDocuments } from "./privateDocuments.ts";
 import { runMigrationBatch } from "./migration.ts";
 import { bearer, isFirebaseConfig, isModerator, verifyFirebaseToken, type FirebaseAuthConfig, type FirebaseUser } from "./firebaseAuth.ts";
@@ -17,6 +18,9 @@ export interface Env {
   MEDIA_BUCKET: BucketBinding;
   DB: DatabaseBinding;
   TENANT_CONFIG_JSON?: string;
+  BACKUP_REPOSITORIES_ENABLED?: string;
+  /** Independent backup grants; never overwrite the existing media tenant secret map. */
+  BACKUP_REPOSITORIES_JSON?: string;
   PRIVATE_DOCUMENTS_ENABLED?: string;
   PRIVATE_DOCUMENT_SCOPES_JSON?: string;
   /** Non-secret tenant map, versioned in the Worker config: end-user (Firebase) tenants only. */
@@ -351,6 +355,7 @@ export default {
   },
   async fetch(request: Request,env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/v1/backup-repositories/")) return backupRepositories(request,env,equalSecrets);
     if (url.pathname.startsWith("/v1/private-documents/")) return privateDocuments(request,env,{equalSecrets});
     if (request.method === "OPTIONS" && (url.pathname.startsWith("/v1/uploads/") || url.pathname.startsWith("/v1/media/"))) {
       return new Response(null,{status:204,headers:{
