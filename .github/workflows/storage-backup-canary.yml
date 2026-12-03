@@ -1,0 +1,36 @@
+name: Storage hosted backup canary
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        required: true
+        type: choice
+        options: [not-approved, approved-synthetic-only]
+      repository:
+        description: Exact new synthetic run-* repository
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: storage-production-synthetic-canary
+  cancel-in-progress: false
+jobs:
+  backup:
+    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'approved-synthetic-only'
+    runs-on: ubuntu-latest
+    environment: storage-production-canary
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends restic
+      - name: Run approved synthetic backup
+        env:
+          BACKUP_CANARY_CONFIRM: ${{ inputs.confirmation }}
+          BACKUP_CANARY_REPOSITORY: ${{ inputs.repository }}
+          BACKUP_CANARY_SECRET_A: ${{ secrets.BACKUP_CANARY_SECRET_A }}
+          BACKUP_CANARY_SECRET_B: ${{ secrets.BACKUP_CANARY_SECRET_B }}
+        run: node backend/scripts/backup-hosted-canary.mjs

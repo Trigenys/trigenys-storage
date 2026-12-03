@@ -65,3 +65,24 @@ test("lock tombstones, read-only and explicit maintenance scopes",async()=>{cons
  assert.equal((await s.call("snapshots/"+sha("snapshot"),"DELETE")).status,200);
  assert.equal((await s.call("snapshots/"+sha("snapshot"))).status,404);
 }finally{s.close();}});
+
+test("authenticated budget is atomic, scoped and rolls over; expired canaries denied before writes",async()=>{
+ const s=setup();try{
+ const g={...grant(a),maxRequestsPerMinute:2,maxRequestsPerDay:3};
+ s.env.BACKUP_REPOSITORIES_JSON=JSON.stringify({alpha:{backupRepositories:{daily:g}},beta:{backupRepositories:{daily:grant(b)}}});
+ const r=await Promise.all([s.call("config"),s.call("config"),s.call("config")]);
+ assert.deepEqual(r.map(x=>x.status).sort(),[404,404,429]);
+ assert.equal((await s.call("config","GET",undefined,{tenant:"beta",user:"beta",secret:b})).status,404);
+ s.db.prepare("UPDATE backup_request_budget SET minute=minute-1 WHERE tenant='alpha'").run();
+ assert.equal((await s.call("config")).status,404);
+ assert.equal((await s.call("config")).status,429);
+ s.db.prepare("UPDATE backup_request_budget SET minute=minute-1440,day=day-1 WHERE tenant='alpha'").run();
+ assert.equal((await s.call("config")).status,404);
+ const now=Math.floor(Date.now()/1000);
+ s.env.BACKUP_REPOSITORIES_JSON=JSON.stringify({"backup-canary-a":{backupRepositories:{daily:{...grant(a),expiresAt:now-1}}}});
+ assert.equal((await s.call("config","GET",undefined,{tenant:"backup-canary-a",user:"backup-canary-a"})).status,401);
+ s.env.BACKUP_REPOSITORIES_JSON=JSON.stringify({"backup-canary-a":{backupRepositories:{daily:{...grant(a),expiresAt:now+7200}}}});
+ assert.equal((await s.call("config","GET",undefined,{tenant:"backup-canary-a",user:"backup-canary-a"})).status,401);
+ assert.equal(s.db.prepare("SELECT count(*) AS n FROM backup_request_budget WHERE tenant='backup-canary-a'").get()?.n,0);
+ }finally{s.close();}
+});

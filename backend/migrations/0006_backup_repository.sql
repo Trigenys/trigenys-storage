@@ -9,3 +9,12 @@ CREATE TABLE backup_object (
  PRIMARY KEY(tenant,repository,kind,name)
 ) STRICT;
 CREATE INDEX backup_object_scope ON backup_object(tenant,repository,state,kind);
+
+-- One row per registered repository, UTC minute/day fixed windows.
+CREATE TABLE backup_request_budget (
+ tenant TEXT NOT NULL, repository TEXT NOT NULL,
+ minute INTEGER NOT NULL, day INTEGER NOT NULL,
+ minute_requests INTEGER NOT NULL CHECK(minute_requests>0),
+ day_requests INTEGER NOT NULL CHECK(day_requests>0),
+ PRIMARY KEY(tenant,repository)
+) STRICT;

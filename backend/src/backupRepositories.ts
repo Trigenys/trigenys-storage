@@ -10,7 +10,7 @@ const MAX_OBJECT=32*1024*1024;
 const MAX_OBJECTS=10000;
 const MAX_REGISTRY_ROWS=100000; // includes tombstones, bounds abandoned/replayed identities
 type Row={object_key:string;sha256:string;size_bytes:number;state:"pending"|"ready"|"deleting"|"deleted"};
-type Grant={transportSecretSha256:string;maxBytes:number;maxObjects:number;maxObjectBytes:number;mode:"append-only"|"read-only"|"maintenance"};
+type Grant={transportSecretSha256:string;maxBytes:number;maxObjects:number;maxObjectBytes:number;maxRequestsPerMinute?:number;maxRequestsPerDay?:number;expiresAt?:number;mode:"append-only"|"read-only"|"maintenance"};
 type Scope=[string,string,string,string];
 type AllStatement=DatabaseStatement & {all<T>():Promise<{results:T[]}>};
 const headers={"cache-control":"private, no-store","x-content-type-options":"nosniff","cross-origin-resource-policy":"same-origin"};
@@ -24,6 +24,9 @@ function validGrant(g:unknown):g is Grant{
   &&Number.isSafeInteger(a.maxBytes)&&a.maxBytes>0&&a.maxBytes<=50*1024**3
   &&Number.isSafeInteger(a.maxObjects)&&a.maxObjects>0&&a.maxObjects<=MAX_OBJECTS
   &&Number.isSafeInteger(a.maxObjectBytes)&&a.maxObjectBytes>0&&a.maxObjectBytes<=MAX_OBJECT
+  &&(a.maxRequestsPerMinute===undefined||Number.isSafeInteger(a.maxRequestsPerMinute)&&a.maxRequestsPerMinute>=1&&a.maxRequestsPerMinute<=240)
+  &&(a.maxRequestsPerDay===undefined||Number.isSafeInteger(a.maxRequestsPerDay)&&a.maxRequestsPerDay>=1&&a.maxRequestsPerDay<=10000)
+  &&(a.expiresAt===undefined||Number.isSafeInteger(a.expiresAt)&&a.expiresAt>0)
   &&["append-only","read-only","maintenance"].includes(a.mode);
 }
 async function grant(request:Request,env:Env,tenant:string,repo:string,equal:(a:string,b:string)=>Promise<boolean>):Promise<Grant|null>{
@@ -39,6 +42,9 @@ async function grant(request:Request,env:Env,tenant:string,repo:string,equal:(a:
   const repos=config[tenant]?.backupRepositories;
   if(!repos||typeof repos!=="object"||!Object.hasOwn(repos,repo))return null;
   const g=repos[repo];if(!validGrant(g))return null;
+  const now=Math.floor(Date.now()/1000);
+  if(g.expiresAt!==undefined&&g.expiresAt<=now)return null;
+  if(tenant.startsWith("backup-canary-")&&(g.expiresAt===undefined||g.expiresAt>now+3600||g.maxBytes>8*1024*1024||g.maxObjects>128||g.mode!=="append-only"))return null;
   // A transport credential cannot be assigned to two repositories, even within one tenant.
   for(const [t,v] of Object.entries(config)){
    const others=(v as {backupRepositories?:Record<string,unknown>}|null)?.backupRepositories;
@@ -83,6 +89,13 @@ export async function backupRepositories(request:Request,env:Env,equal:(a:string
  const g=await grant(request,env,tenant,repo,equal);
  if(!g)return reply(401,null,{"www-authenticate":'Basic realm="Private backup repository"'});
  const method=request.method;
+ // Only authorized traffic reaches D1. Atomic minute/day budgets bound expensive
+ // authenticated operations; infrastructure-level anonymous abuse is separate.
+ try {
+  const minute=Math.floor(Date.now()/60000),day=Math.floor(minute/1440);
+  const result=await env.DB.prepare("INSERT INTO backup_request_budget(tenant,repository,minute,day,minute_requests,day_requests) VALUES(?,?,?,?,1,1) ON CONFLICT(tenant,repository) DO UPDATE SET minute=excluded.minute,day=excluded.day,minute_requests=CASE WHEN minute=excluded.minute THEN minute_requests+1 ELSE 1 END,day_requests=CASE WHEN day=excluded.day THEN day_requests+1 ELSE 1 END WHERE excluded.minute>=minute AND excluded.day>=day AND (minute!=excluded.minute OR minute_requests<?) AND (day!=excluded.day OR day_requests<?)").bind(tenant,repo,minute,day,g.maxRequestsPerMinute??120,g.maxRequestsPerDay??5000).run();
+  if(result.meta?.changes!==1)return reply(429,null,{"retry-after":"60"});
+ }catch{return reply(503);}
  if(tail===""&&url.search==="?create=true"&&method==="POST")return reply(g.mode==="read-only"?403:200);
  if(url.search)return reply(404);
  if(tail==="")return reply(method==="DELETE"?403:404);
