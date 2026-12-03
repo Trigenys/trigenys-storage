@@ -9,6 +9,9 @@ on:
       - "package.json"
       - "tsconfig.json"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/project-automation.yml"
+      - ".github/issue-reconciliation-policy.json"
+      - ".appfactory/reconciliation/**"
   pull_request:
     branches: [main]
     paths:
@@ -17,6 +20,9 @@ on:
       - "package.json"
       - "tsconfig.json"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/project-automation.yml"
+      - ".github/issue-reconciliation-policy.json"
+      - ".appfactory/reconciliation/**"
   workflow_dispatch:
 
 permissions:
