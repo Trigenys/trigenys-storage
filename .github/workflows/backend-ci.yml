@@ -24,8 +24,10 @@ jobs:
       - name: Validate Worker
         working-directory: backend
         run: npm install --ignore-scripts --no-audit --no-fund && npm run check
+      - name: Install real Restic client for isolated canary
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends restic && restic version
       - name: Isolated local Worker D1/R2 HTTP canary
-        timeout-minutes: 5
+        timeout-minutes: 8
         working-directory: backend
         run: node scripts/private-document-local.mjs
       - name: Wrangler dry run
