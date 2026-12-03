@@ -58,3 +58,16 @@ export function qualifyRelease(p:ReleaseProof,now:number):ReleaseDecision{
  if(p.providerRollbackRestricted!==true)blockers.push("PROVIDER_ROLLBACK_NOT_RESTRICTED");
  return {ready:blockers.length===0,blockers};
 }
+
+/** Provider metadata is not an authority receipt. In particular neither secret
+ * names nor their absence proves how historic code authorizes this repository.
+ * This deliberately cannot promote an unknown version to a safe proof. */
+export function historicalMetadataEvidence(versionId:string,tenant:string,repository:string,
+  bindings:unknown):{proof:VersionProof;metadata:"bindings-present"|"bindings-not-listed"|"unknown"}{
+ if(!uuid.test(versionId)||!id.test(tenant)||!id.test(repository))throw Error("VERSION_SCOPE_INVALID");
+ const proof:VersionProof={versionId,tenant,repository,authorization:"unknown"};
+ if(!Array.isArray(bindings)||bindings.some(b=>!b||typeof b!=="object"||typeof b.name!=="string"||typeof b.type!=="string"))
+  return {proof,metadata:"unknown"};
+ const present=bindings.some(b=>b.name==="BACKUP_REPOSITORIES_JSON"||b.name==="BACKUP_REPOSITORIES_ENABLED");
+ return {proof,metadata:present?"bindings-present":"bindings-not-listed"};
+}
