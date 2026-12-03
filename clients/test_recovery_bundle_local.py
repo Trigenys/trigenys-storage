@@ -2,6 +2,7 @@
 No provider credentials, production config, or new backup implementation.
 """
 import hashlib
+from contextlib import nullcontext
 import importlib.util
 import json
 import os
@@ -41,27 +42,33 @@ def main():
     print("START anchor fixture init",flush=True)
     m.run(eb,env_b,["init","--repository-version=2"],timeout=45)
     print("PASS anchor fixture init",flush=True)
-    with fixture(root) as (archive,foreground,restore):
+    pg_mode=os.environ.get('STORAGE_PG_BACKUP_PROBE')=='isolated-postgres-restic'
+    if os.environ.get('GITHUB_ACTIONS')=='true':assert pg_mode,'CI must execute actual PostgreSQL fixture'
+    context=fixture(root) if pg_mode else nullcontext((put('recovery-archive.bin',secrets.token_bytes(128*1024)),None,None))
+    with context as (archive,foreground,restore):
         document=put("recovery-object.bin",secrets.token_bytes(4096))
         manifest=put("recovery-manifest.json",json.dumps({"schema":1,"archiveSha256":m.file_digest(archive),"objectSha256":m.file_digest(document)},sort_keys=True).encode())
         journal=put("recovery-journal.json",b'{"sequence":2,"fixture":true}')
         files=[archive,document,manifest,journal]
         print("START recovery bundle backup and verification",flush=True)
-        # Run the real shared client implementation inside a verified user scope.
-        # The production HTTPS-only CLI is not weakened to accept a local HTTP fixture.
-        runtime=pathlib.Path("/run/user")/str(os.getuid())
-        env_scope={**os.environ}
-        if "XDG_RUNTIME_DIR" not in env_scope and runtime.is_dir() and runtime.stat().st_uid==os.getuid():
-            env_scope["XDG_RUNTIME_DIR"]=str(runtime)
-        with foreground() as count:
-            before=count();start=time.monotonic()
-            cmd=["systemd-run","--user","--scope","--quiet","--collect","-p","MemoryMax=256M","-p","MemorySwapMax=0","-p","CPUQuota=50%","-p","TasksMax=64","-p","RuntimeMaxSec=90s","--",sys.executable,str(pathlib.Path(__file__).resolve()),"--scoped-bundle",origin,str(root)]
-            run=subprocess.run(cmd,env=env_scope,capture_output=True,timeout=95)
-            assert run.returncode==0,"scoped backup failed"
-            data=json.loads(run.stdout)
-            duration=round((time.monotonic()-start)*1000,3);after=count()
-            assert after>before,"no foreground commit during scoped backup"
-        print(json.dumps({"probe":"storage-logical-backup-overlap","backupMs":duration,"commitsDuringBackupInterval":after-before,"scope":data["scope"],"productionApproved":False}),flush=True)
+        if pg_mode:
+            # Run the real shared client implementation inside a verified user scope.
+            # The production HTTPS-only CLI is not weakened to accept a local HTTP fixture.
+            runtime=pathlib.Path("/run/user")/str(os.getuid())
+            env_scope={**os.environ}
+            if "XDG_RUNTIME_DIR" not in env_scope and runtime.is_dir() and runtime.stat().st_uid==os.getuid():
+                env_scope["XDG_RUNTIME_DIR"]=str(runtime)
+            with foreground() as count:
+                before=count();start=time.monotonic()
+                cmd=["systemd-run","--user","--scope","--quiet","--collect","-p","MemoryMax=256M","-p","MemorySwapMax=0","-p","CPUQuota=50%","-p","TasksMax=64","-p","RuntimeMaxSec=90s","--",sys.executable,str(pathlib.Path(__file__).resolve()),"--scoped-bundle",origin,str(root)]
+                run=subprocess.run(cmd,env=env_scope,capture_output=True,timeout=95)
+                assert run.returncode==0,"scoped backup failed"
+                data=json.loads(run.stdout)
+                duration=round((time.monotonic()-start)*1000,3);after=count()
+                assert after>before,"no foreground commit during scoped backup"
+            print(json.dumps({"probe":"storage-logical-backup-overlap","backupMs":duration,"commitsDuringBackupInterval":after-before,"scope":data["scope"],"productionApproved":False}),flush=True)
+        else:
+            data=m.backup(ea,env_a,files,'recovery-bundle-fixture',full_check=True)
         assert data["byteRoundTrip"] and data["fullRepositoryCheck"] and len(data["sha256"])==4
         print("PASS recovery bundle backup and verification",flush=True)
         # Anchor is bound to the confirmed bundle snapshot, not a new backup of
@@ -86,7 +93,7 @@ def main():
             e,env,snapshot=(eb,env_b,proof["snapshot"]) if p==anchor else (ea,env_a,data["snapshot"])
             restored=m.run(e,env,["dump",snapshot,str(p)],timeout=30)
             assert hashlib.sha256(restored).hexdigest()==want
-            if p==archive:
+            if p==archive and pg_mode:
                 print(json.dumps({"probe":"storage-postgres-restic-roundtrip","status":"PASS",**restore(restored),"archiveSha256":want,"hostedQualified":False,"productionApproved":False}),flush=True)
         print("PASS shared Restic four-file recovery bundle and separate anchor: 5/5 byte restores after local deletion; cross-repository restores denied")
         print("LIMIT local workerd emulators; separate repository credentials, not independent physical custody or anti-rollback")
