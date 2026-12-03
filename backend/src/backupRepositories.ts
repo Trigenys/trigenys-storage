@@ -29,7 +29,8 @@ export function validGrant(g:unknown):g is Grant{
   &&(a.expiresAt===undefined||Number.isSafeInteger(a.expiresAt)&&a.expiresAt>0)
   &&["append-only","read-only","maintenance"].includes(a.mode);
 }
-async function grant(request:Request,env:Env,tenant:string,repo:string,equal:(a:string,b:string)=>Promise<boolean>):Promise<Grant|null>{
+export type BackupGrantPolicyResolver=(tenant:string,repository:string,now:number)=>Promise<Grant|null>;
+async function grant(request:Request,env:Env,tenant:string,repo:string,equal:(a:string,b:string)=>Promise<boolean>,resolvePolicy?:BackupGrantPolicyResolver):Promise<Grant|null>{
  try{
   const auth=request.headers.get("authorization")??"";
   if(auth.length>1024||!/^Basic [A-Za-z0-9+/]+={0,2}$/.test(auth))return null;
@@ -37,6 +38,13 @@ async function grant(request:Request,env:Env,tenant:string,repo:string,equal:(a:
   if(colon<0||raw.slice(0,colon)!==tenant)return null;
   const secret=raw.slice(colon+1);
   if(secret.length<32||secret.length>256||!/^[\x21-\x7e]+$/.test(secret))return null;
+  // Internal injection only: no request or environment switch can select it.
+  if(resolvePolicy){
+   const now=Math.floor(Date.now()/1000),g=await resolvePolicy(tenant,repo,now);
+   if(!validGrant(g)||g.expiresAt!==undefined&&g.expiresAt<=Math.floor(Date.now()/1000))return null;
+   if(tenant.startsWith("backup-canary-")&&(g.expiresAt===undefined||g.expiresAt>now+3600||g.maxBytes>8*1024*1024||g.maxObjects>128||g.mode!=="append-only"))return null;
+   return await equal(await shaText(secret),g.transportSecretSha256)?g:null;
+  }
   const config=JSON.parse(env.BACKUP_REPOSITORIES_JSON??"{}");
   if(!config||typeof config!=="object"||!Object.hasOwn(config,tenant))return null;
   const repos=config[tenant]?.backupRepositories;
@@ -81,15 +89,17 @@ function rangeOf(raw:string,n:number):[number,number]|null{
  if(a===null)return b&&b>0?[Math.max(0,n-b),n-1]:null;
  return a<n&&(b===null||b>=a)?[a,Math.min(n-1,b??n-1)]:null;
 }
-export async function backupRepositories(request:Request,env:Env,equal:(a:string,b:string)=>Promise<boolean>):Promise<Response>{
+export async function backupRepositories(request:Request,env:Env,equal:(a:string,b:string)=>Promise<boolean>,resolvePolicy?:BackupGrantPolicyResolver):Promise<Response>{
  const url=new URL(request.url),m=ROUTE.exec(url.pathname);
  if(env.BACKUP_REPOSITORIES_ENABLED!=="true"||!m)return reply(404);
  if(request.headers.has("origin"))return reply(403);
  const [,tenant,repo,tail]=m;
- const g=await grant(request,env,tenant,repo,equal);
+ const g=await grant(request,env,tenant,repo,equal,resolvePolicy);
  if(!g)return reply(401,null,{"www-authenticate":'Basic realm="Private backup repository"'});
  const method=request.method;
- // Only authorized traffic reaches D1. Atomic minute/day budgets bound expensive
+ // Only authorized traffic reaches the quota/write path. Candidate policy lookup
+ // itself uses D1; anonymous abuse must be bounded before live cutover.
+ // Atomic minute/day budgets bound expensive
  // authenticated operations; infrastructure-level anonymous abuse is separate.
  try {
   const minute=Math.floor(Date.now()/60000),day=Math.floor(minute/1440);
