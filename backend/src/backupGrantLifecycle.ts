@@ -18,7 +18,7 @@ export type GrantReceipt = Scope & {
 const id=/^[a-z][a-z0-9-]{1,39}$/;
 const integer=(n:number,min:number,max:number)=>Number.isSafeInteger(n)&&n>=min&&n<=max;
 function scope(s:Scope){
- if(!s||!id.test(s.tenant)||!id.test(s.repository)||s.tenant.startsWith("backup-canary-"))
+ if(!s||typeof s.tenant!=="string"||typeof s.repository!=="string"||!id.test(s.tenant)||!id.test(s.repository)||s.tenant.startsWith("backup-canary-"))
   throw Error("GRANT_SCOPE_INVALID");
 }
 function approval(a:Approval){
