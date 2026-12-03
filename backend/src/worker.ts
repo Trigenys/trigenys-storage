@@ -19,6 +19,8 @@ export interface Env {
   DB: DatabaseBinding;
   TENANT_CONFIG_JSON?: string;
   BACKUP_REPOSITORIES_ENABLED?: string;
+  /** Independent backup grants; never overwrite the existing media tenant secret map. */
+  BACKUP_REPOSITORIES_JSON?: string;
   PRIVATE_DOCUMENTS_ENABLED?: string;
   PRIVATE_DOCUMENT_SCOPES_JSON?: string;
   /** Non-secret tenant map, versioned in the Worker config: end-user (Firebase) tenants only. */

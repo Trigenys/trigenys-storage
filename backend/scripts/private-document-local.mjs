@@ -46,7 +46,7 @@ try{
   compatibility_date:"2026-10-01",workers_dev:false,
   d1_databases:[{binding:"DB",database_name:"storage-local-canary",database_id:"00000000-0000-4000-8000-000000000001",migrations_dir:path.join(backend,"migrations")}],
   r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"storage-local-canary"}],
-  vars:{BACKUP_REPOSITORIES_ENABLED:"true",TENANT_CONFIG_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(backupSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
+  vars:{BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(backupSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
    ["storage-canary:"+orgA]:{secret:secretA,maxBytes:8388608},
    ["storage-canary:"+orgB]:{secret:secretB,maxBytes:8388608}
   })},triggers:{crons:[]}

@@ -34,7 +34,7 @@ async function grant(request:Request,env:Env,tenant:string,repo:string,equal:(a:
   if(colon<0||raw.slice(0,colon)!==tenant)return null;
   const secret=raw.slice(colon+1);
   if(secret.length<32||secret.length>256||!/^[\x21-\x7e]+$/.test(secret))return null;
-  const config=JSON.parse(env.TENANT_CONFIG_JSON??"{}");
+  const config=JSON.parse(env.BACKUP_REPOSITORIES_JSON??"{}");
   if(!config||typeof config!=="object"||!Object.hasOwn(config,tenant))return null;
   const repos=config[tenant]?.backupRepositories;
   if(!repos||typeof repos!=="object"||!Object.hasOwn(repos,repo))return null;

@@ -11,7 +11,7 @@ function setup(){
  const db=new DatabaseSync(":memory:");
  db.exec(readFileSync(new URL("../migrations/0006_backup_repository.sql",import.meta.url),"utf8"));
  const objects=new Map<string,ArrayBuffer>();let lose=false,puts=0;
- const env:Env={BACKUP_REPOSITORIES_ENABLED:"true",TENANT_CONFIG_JSON:JSON.stringify({alpha:{backupRepositories:{daily:grant(a)}},beta:{backupRepositories:{daily:grant(b)}}}),
+ const env:Env={BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({alpha:{backupRepositories:{daily:grant(a)}},beta:{backupRepositories:{daily:grant(b)}}}),
  DB:{prepare(sql){let args:string[]=[];const stmt={bind(...values:unknown[]){args=values as string[];return stmt;},
  async first<T>(){return(db.prepare(sql).get(...args)??null) as T|null;},async all<T>(){return{results:db.prepare(sql).all(...args) as T[]};},
  async run(){return{meta:{changes:Number(db.prepare(sql).run(...args).changes)}};}};return stmt;}},
@@ -35,11 +35,11 @@ test("backup authorization, opt-in, immutability, v1/v2 and range contract",asyn
  assert.equal((await s.call("data/"+sha("pack"),"DELETE")).status,403);
  assert.equal((await s.call("","DELETE")).status,403);
  assert.equal((await s.call("data/"+sha("different"),"POST","pack")).status,400);
- s.env.TENANT_CONFIG_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a)}},beta:{backupRepositories:{daily:grant(a)}}});
+ s.env.BACKUP_REPOSITORIES_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a)}},beta:{backupRepositories:{daily:grant(a)}}});
  assert.equal((await s.call("config")).status,401);
 }finally{s.close();}});
 test("atomic quota reservations include pending and concurrent writes, exact retry reconciles lost reply",async()=>{const s=setup();try{
- s.env.TENANT_CONFIG_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a,"append-only",9,2)}}});
+ s.env.BACKUP_REPOSITORIES_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a,"append-only",9,2)}}});
  s.lose();assert.equal((await s.put("data","aaaa")).status,503);
  assert.equal((await s.call("data/"+sha("aaaa"))).status,404);
  assert.deepEqual(await(await s.call("data/")).json(),[]);
@@ -56,11 +56,11 @@ test("lock tombstones, read-only and explicit maintenance scopes",async()=>{cons
  assert.equal((await s.put("locks","lock")).status,409);
  assert.equal((await s.call("locks/"+sha("lock"))).status,404);
  assert.equal((await s.put("snapshots","snapshot")).status,200);
- s.env.TENANT_CONFIG_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a,"read-only")}}});
+ s.env.BACKUP_REPOSITORIES_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a,"read-only")}}});
  assert.equal((await s.call("snapshots/"+sha("snapshot"))).status,200);
  assert.equal((await s.put("data","other")).status,403);
  assert.equal((await s.call("snapshots/"+sha("snapshot"),"DELETE")).status,403);
- s.env.TENANT_CONFIG_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a,"maintenance")}}});
+ s.env.BACKUP_REPOSITORIES_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a,"maintenance")}}});
  assert.equal((await s.call("snapshots/"+sha("snapshot"),"DELETE")).status,200);
  assert.equal((await s.call("snapshots/"+sha("snapshot"),"DELETE")).status,200);
  assert.equal((await s.call("snapshots/"+sha("snapshot"))).status,404);
