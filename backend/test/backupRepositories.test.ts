@@ -3,7 +3,10 @@ import {test} from "node:test";
 import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
 import {createHash} from "node:crypto";
-import worker,{type Env} from "../src/worker.ts";
+import worker,{equalSecrets,type Env} from "../src/worker.ts";
+import {backupRepositories} from "../src/backupRepositories.ts";
+import {adoptExistingGrant,resolveCandidateGrant} from "../src/backupGrantResolver.ts";
+import {transitionGrant} from "../src/backupGrantLifecycle.ts";
 const sha=(b:string|Uint8Array)=>createHash("sha256").update(b).digest("hex");
 const a="fixture-alpha-transport-secret-0123456789",b="fixture-beta-transport-secret-0123456789";
 const grant=(secret:string,mode="append-only",maxBytes=64,maxObjects=4)=>({transportSecretSha256:sha(secret),mode,maxBytes,maxObjects,maxObjectBytes:32});
@@ -84,5 +87,37 @@ test("authenticated budget is atomic, scoped and rolls over; expired canaries de
  s.env.BACKUP_REPOSITORIES_JSON=JSON.stringify({"backup-canary-a":{backupRepositories:{daily:{...grant(a),expiresAt:now+7200}}}});
  assert.equal((await s.call("config","GET",undefined,{tenant:"backup-canary-a",user:"backup-canary-a"})).status,401);
  assert.equal(s.db.prepare("SELECT count(*) AS n FROM backup_request_budget WHERE tenant='backup-canary-a'").get()?.n,0);
+ }finally{s.close();}
+});
+
+test("actual REST handler cutover: old inventory cannot resurrect revoked grant; unrelated tenant preserved",async()=>{
+ const s=setup();try{
+ s.db.exec(readFileSync(new URL("../migrations/0007_backup_grant_lifecycle.sql",import.meta.url),"utf8"));
+ const now=Math.floor(Date.now()/1000),scope={tenant:"alpha",repository:"daily"};
+ const raw=JSON.stringify({alpha:{backupRepositories:{daily:{...grant(a),expiresAt:now+600}}},beta:{backupRepositories:{daily:grant(b)}}});
+ s.env.BACKUP_REPOSITORIES_JSON=raw;
+ const managed=new Set(["alpha/daily"]);
+ const resolver=(tenant:string,repository:string,time:number)=>resolveCandidateGrant(s.env.DB,raw,managed,{tenant,repository},time);
+ const call=(tenant:string,secret:string,method="GET",body?:string)=>backupRepositories(new Request("https://fixture.test/v1/backup-repositories/"+tenant+"/daily/config",{method,body,headers:{authorization:"Basic "+Buffer.from(tenant+":"+secret).toString("base64")}}),s.env,equalSecrets,resolver);
+ assert.equal((await call("alpha",a,"POST","config")).status,401);
+ await adoptExistingGrant(s.env.DB,raw,scope,{approvalId:"fixture-adopt",now});
+ assert.equal((await call("alpha",a,"POST","config")).status,200);
+ assert.equal((await call("alpha",a)).status,200);
+ assert.equal((await call("alpha",b)).status,401);
+ assert.equal((await call("beta",b,"POST","other")).status,200);
+ await transitionGrant(s.env.DB,scope,1,{kind:"renew",expiresAt:now+1200},{approvalId:"fixture-renew",now});
+ assert.equal((await call("alpha",a)).status,200);
+ assert.equal((await call("alpha",a,"DELETE")).status,403);
+ await transitionGrant(s.env.DB,scope,2,{kind:"revoke"},{approvalId:"fixture-revoke",now});
+ assert.equal((await call("alpha",a)).status,401);
+ assert.equal((await call("alpha",a,"POST","config")).status,401);
+ assert.equal((await call("beta",b)).status,200);
+ assert.equal(s.objects.size,2);
+ // Explicitly demonstrate why the legacy-only release must never be rolled
+ // back into service following a registry cutover.
+ assert.equal((await s.call("config")).status,200);
+ // Failure of the selected resolver does not fall through to legacy.
+ const failed=await backupRepositories(new Request("https://fixture.test/v1/backup-repositories/alpha/daily/config",{headers:{authorization:"Basic "+Buffer.from("alpha:"+a).toString("base64")}}),s.env,equalSecrets,async()=>{throw Error("fixture unavailable")});
+ assert.equal(failed.status,401);
  }finally{s.close();}
 });
