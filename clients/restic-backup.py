@@ -3,7 +3,7 @@
 Production CLI only permits HTTPS and explicit configured repository, binary and private files.
 Never displays credentials, restic stderr or plaintext. No deletes/retention.
 """
-import argparse, datetime, hashlib, json, os, re, stat, subprocess, tempfile
+import argparse, datetime, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -48,7 +48,9 @@ def capacity():
 def backup(exe,env,files,tag,*,full_check=False):
     require(len(files) and len(files)<=32 and len(set(files))==len(files),"bounded unique files required")
     require(re.fullmatch(r"[a-zA-Z0-9._-]{1,80}",tag),"tag bounds")
-    hashes={str(private(p)):file_digest(p) for p in files}
+    sources=[private(p) for p in files]
+    require(shutil.disk_usage(tempfile.gettempdir()).free>=1024**3+max(p.stat().st_size for p in sources),"insufficient temporary recovery disk")
+    hashes={str(p):file_digest(p) for p in sources}
     capacity()
     raw=run(exe,env,["backup","--json","--tag",tag,"--",*hashes])
     summary=[x for line in raw.splitlines() if (x:=json.loads(line)).get("message_type")=="summary"]
@@ -60,8 +62,42 @@ def backup(exe,env,files,tag,*,full_check=False):
             run(exe,env,["dump",snap,path],stdout=f);f.seek(0)
             require(digest(f)==wanted and file_digest(private(Path(path)))==wanted,"restored bytes or source changed")
     return {"snapshot":snap,"sha256":hashes,"verifiedAt":datetime.datetime.now(datetime.timezone.utc).isoformat(),"byteRoundTrip":True,"fullRepositoryCheck":full_check}
+def scope_bounded(root=Path("/sys/fs/cgroup"),membership=Path("/proc/self/cgroup")):
+    """Verify kernel-enforced limits, not merely requested systemd properties."""
+    try:
+        lines=[line[3:] for line in membership.read_text().splitlines() if line.startswith("0::")]
+        if len(lines)!=1 or not lines[0].startswith("/") or ".." in Path(lines[0]).parts:return False
+        current=root/lines[0].lstrip("/")
+        memory=(current/"memory.max").read_text().strip()
+        swap=(current/"memory.swap.max").read_text().strip()
+        quota,period=(current/"cpu.max").read_text().split()
+        pids=(current/"pids.max").read_text().strip()
+        return (memory.isdigit() and 0<int(memory)<=256*1024**2 and swap=="0"
+                and quota.isdigit() and period.isdigit() and 0<int(quota)*2<=int(period)
+                and pids.isdigit() and 0<int(pids)<=64)
+    except (OSError,ValueError):return False
+
+def enter_scope():
+    if scope_bounded():return
+    require(os.environ.get("TRIGENYS_BACKUP_SCOPE_ATTEMPTED")!="1","kernel resource limits unavailable; no backup started")
+    systemd=shutil.which("systemd-run")
+    require(systemd is not None,"systemd-run unavailable; no backup started")
+    # Start a transient scope, never enable linger or modify a systemd service.
+    env={k:os.environ[k] for k in ("PATH","HOME","LANG","LC_ALL","SSL_CERT_FILE","SSL_CERT_DIR","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
+    if os.getuid()!=0 and "XDG_RUNTIME_DIR" not in env:
+        runtime=Path("/run/user")/str(os.getuid())
+        if runtime.is_dir() and runtime.stat().st_uid==os.getuid():env["XDG_RUNTIME_DIR"]=str(runtime)
+    env["TRIGENYS_BACKUP_SCOPE_ATTEMPTED"]="1"
+    args=[systemd,*(("--user",) if os.getuid()!=0 else ())]
+    args.extend(["--scope","--quiet","--collect","-p","MemoryMax=256M","-p","MemorySwapMax=0","-p","CPUQuota=50%","-p","TasksMax=64","-p","RuntimeMaxSec=480s","--",sys.executable,str(Path(__file__).resolve()),*sys.argv[1:]])
+    status=subprocess.run(args,env=env,stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=490).returncode
+    raise SystemExit(status if status else 0)
+
 def main():
     os.umask(0o077)
+    enter_scope()
+    if sys.argv[1:]==["--probe"]:
+        print("TRIGENYS_BACKUP_SCOPE_OK");return
     p=argparse.ArgumentParser();p.add_argument("--config",type=Path,required=True)
     g=p.add_mutually_exclusive_group(required=True);g.add_argument("--plan",action="store_true");g.add_argument("--init",action="store_true");g.add_argument("--backup",nargs="+",type=Path)
     p.add_argument("--tag",default="backup");p.add_argument("--full-check",action="store_true");a=p.parse_args()
