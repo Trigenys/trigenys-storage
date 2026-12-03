@@ -14,7 +14,7 @@ const wrangler=path.join(backend,"node_modules",".bin","wrangler");
 const config=path.join(tmp,"wrangler.json");
 const persist=path.join(tmp,"state");
 const cleanEnv={};
-for(const k of ["PATH","HOME","USERPROFILE","SYSTEMROOT","TEMP","TMP","TMPDIR","CI","LANG","LC_ALL"]){
+for(const k of ["PATH","HOME","USERPROFILE","SYSTEMROOT","TEMP","TMP","TMPDIR","CI","LANG","LC_ALL","GITHUB_ACTIONS","STORAGE_PG_BACKUP_PROBE"]){
  if(process.env[k])cleanEnv[k]=process.env[k];
 }
 cleanEnv.CI="true";cleanEnv.WRANGLER_SEND_METRICS="false";
