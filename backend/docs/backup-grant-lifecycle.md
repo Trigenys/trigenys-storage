@@ -1,0 +1,5 @@
+# Repository grant lifecycle — internal foundation
+
+Refs #23 and Trigenys/appfactory#228. Additive D1 schema 0007 and internal persistence primitives only. No route, migration deployment or change to the legacy Restic authorizer. The CAS transitions preserve transport verifier and quotas, cap renewal at 30 days, record an atomic per-scope audit and retain terminal revocation tombstones. The approval ID is an audit correlation, not authentication. Tests exercise isolated SQLite fixtures, stale versions, duplicate verifier rejection, atomic rollback and terminal revocation.
+
+Next gate: trusted inventory/adoption, cross-legacy verifier uniqueness and a single authoritative resolver with no legacy fallback after adoption or revocation. Verify current deployment and complete grant inventory before cutover. Do not allow callers to select provider coordinates or import credentials; use AppFactory exact OIDC workflow contracts plus independently authorized approval. A live migration must be reviewed and a canary qualified; this PR does not renew any grant. No paid resources or new backup transport.
