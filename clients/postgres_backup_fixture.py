@@ -33,7 +33,7 @@ def fixture(root):
                "-e","POSTGRES_DB="+DB,IMAGE,env={**os.environ,"POSTGRES_PASSWORD":secrets.token_hex(32)})
         created=True
         for _ in range(40):
-            r=subprocess.run(["docker","exec",name,"pg_isready","-U","postgres","-d",DB],capture_output=True,timeout=3)
+            r=subprocess.run(["docker","exec",name,"pg_isready","-h","127.0.0.1","-U","postgres","-d",DB],capture_output=True,timeout=3)
             if r.returncode==0:break
             time.sleep(.5)
         else:raise AssertionError("fixture database readiness")
