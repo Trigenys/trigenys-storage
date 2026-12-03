@@ -4,6 +4,7 @@ import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
 import type {DatabaseBinding} from "../src/worker.ts";
 import {adoptGrant,observeGrant,transitionGrant} from "../src/backupGrantLifecycle.ts";
+import {adoptExistingGrant,resolveCandidateGrant} from "../src/backupGrantResolver.ts";
 const now=1800000000;
 const scope={tenant:"alpha",repository:"daily"};
 const initial={...scope,transportSha256:"a".repeat(64),maxBytes:1024,maxObjects:10,maxObjectBytes:512,maxRequestsPerMinute:20,maxRequestsPerDay:100,expiresAt:now+600};
@@ -58,5 +59,36 @@ test("invalid scope, unbounded expiry, malformed approval rejected before write"
  await assert.rejects(adoptGrant(db,g,approval("invalid")));
  await assert.rejects(adoptGrant(db,initial,approval("")));
  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM backup_grant").get()?.n,0);
+ }finally{sqlite.close();}
+});
+
+const legacyGrant={transportSecretSha256:initial.transportSha256,mode:"append-only",maxBytes:1024,maxObjects:10,maxObjectBytes:512,maxRequestsPerMinute:20,maxRequestsPerDay:100,expiresAt:now+600};
+const rawInventory=(extra:Record<string,unknown>={})=>JSON.stringify({alpha:{backupRepositories:{daily:legacyGrant}},...extra});
+test("candidate resolver preserves legacy until adoption, then never revives revoked or expired grant",async()=>{
+ const {db,sqlite}=setup();try{
+ const raw=rawInventory(),managed=new Set(["alpha/daily"]),unmanaged=new Set<string>();
+ assert.equal((await resolveCandidateGrant(db,raw,unmanaged,scope,now))?.expiresAt,now+600);
+ assert.equal(await resolveCandidateGrant(db,raw,managed,scope,now),null);
+ await adoptExistingGrant(db,raw,scope,approval("adopt"));
+ await transitionGrant(db,scope,1,{kind:"renew",expiresAt:now+1200},approval("renew"));
+ assert.equal((await resolveCandidateGrant(db,raw,managed,scope,now+700))?.expiresAt,now+1200);
+ assert.equal(await resolveCandidateGrant(db,raw,managed,scope,now+1200),null);
+ await transitionGrant(db,scope,2,{kind:"revoke"},approval("revoke"));
+ assert.equal(await resolveCandidateGrant(db,raw,unmanaged,scope,now+1),null);
+ }finally{sqlite.close();}
+});
+test("candidate cutover refuses incomplete inventory, cross-legacy verifier and database outage",async()=>{
+ const {db,sqlite}=setup();try{
+ const raw=rawInventory(),unmanaged=new Set<string>();
+ const duplicate=rawInventory({beta:{backupRepositories:{daily:legacyGrant}}});
+ await assert.rejects(adoptExistingGrant(db,duplicate,scope,approval("duplicate")));
+ await assert.rejects(adoptExistingGrant(db,raw,scope,approval("expired",now+600)),/GRANT_ADOPTION_NOT_ELIGIBLE/);
+ await adoptExistingGrant(db,raw,scope,approval("adopt"));
+ const drift=rawInventory({alpha:{backupRepositories:{}},beta:{backupRepositories:{daily:legacyGrant}}});
+ assert.equal(await resolveCandidateGrant(db,drift,unmanaged,scope,now),null);
+ assert.equal(await resolveCandidateGrant(db,drift,unmanaged,{tenant:"beta",repository:"daily"},now),null);
+ assert.equal(await resolveCandidateGrant(db,"invalid",unmanaged,scope,now),null);
+ const broken:DatabaseBinding={prepare(){throw Error("D1 unavailable");}};
+ assert.equal(await resolveCandidateGrant(broken,raw,unmanaged,scope,now),null);
  }finally{sqlite.close();}
 });
