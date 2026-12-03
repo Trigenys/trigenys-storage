@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import {test} from "node:test";
+import {DatabaseSync} from "node:sqlite";
+import {readFileSync} from "node:fs";
+import type {DatabaseBinding} from "../src/worker.ts";
+import {adoptGrant,observeGrant,transitionGrant} from "../src/backupGrantLifecycle.ts";
+const now=1800000000;
+const scope={tenant:"alpha",repository:"daily"};
+const initial={...scope,transportSha256:"a".repeat(64),maxBytes:1024,maxObjects:10,maxObjectBytes:512,maxRequestsPerMinute:20,maxRequestsPerDay:100,expiresAt:now+600};
+const approval=(approvalId:string,at=now)=>({approvalId,now:at});
+function setup(){
+ const sqlite=new DatabaseSync(":memory:");
+ sqlite.exec(readFileSync(new URL("../migrations/0007_backup_grant_lifecycle.sql",import.meta.url),"utf8"));
+ const db:DatabaseBinding={prepare(sql){let args:unknown[]=[];const stmt={bind(...v:unknown[]){args=v;return stmt;},
+ async first<T>(){return (sqlite.prepare(sql).get(...args as string[])??null) as T|null;},
+ async run(){return {meta:{changes:Number(sqlite.prepare(sql).run(...args as string[]).changes)}};}};return stmt;}};
+ return {db,sqlite};
+}
+test("adoption preserves scope and verifier without exposing verifier in receipt",async()=>{
+ const {db,sqlite}=setup();try{
+ assert.equal(await observeGrant(db,scope,now),null);
+ assert.deepEqual(await adoptGrant(db,initial,approval("adopt")),{version:1,state:"active"});
+ const r=await observeGrant(db,scope,now);assert.equal(r?.maxBytes,1024);assert.equal(r?.mode,"append-only");assert.ok(!JSON.stringify(r).includes(initial.transportSha256));
+ assert.equal((await observeGrant(db,scope,now+600))?.state,"expired");
+ await assert.rejects(adoptGrant(db,initial,approval("duplicate")),/GRANT_CONFLICT/);
+ await assert.rejects(adoptGrant(db,{...initial,tenant:"beta"},approval("duplicate-verifier")));
+ assert.equal(await observeGrant(db,{tenant:"beta",repository:"daily"},now),null);
+ }finally{sqlite.close();}
+});
+test("renewal is CAS, scopes isolated, audit atomic, no policy drift",async()=>{
+ const {db,sqlite}=setup();try{
+ await adoptGrant(db,initial,approval("adopt"));
+ await adoptGrant(db,{...initial,tenant:"beta",transportSha256:"b".repeat(64)},approval("adopt-beta"));
+ const outcomes=await Promise.allSettled([transitionGrant(db,scope,1,{kind:"renew",expiresAt:now+1000},approval("renew-a")),
+ transitionGrant(db,scope,1,{kind:"renew",expiresAt:now+1200},approval("renew-b"))]);
+ assert.equal(outcomes.filter(r=>r.status==="fulfilled").length,1);
+ const r=await observeGrant(db,scope,now);assert.equal(r?.version,2);assert.equal(r?.maxObjects,10);
+ assert.equal((await observeGrant(db,{tenant:"beta",repository:"daily"},now))?.version,1);
+ await assert.rejects(transitionGrant(db,scope,2,{kind:"renew",expiresAt:now+2000},approval("adopt")));
+ assert.equal((await observeGrant(db,scope,now))?.version,2);
+ assert.equal(sqlite.prepare("SELECT count(*) AS n FROM backup_grant_audit WHERE tenant='alpha'").get()?.n,2);
+ assert.throws(()=>sqlite.exec("UPDATE backup_grant SET max_bytes=10000,version=version+1 WHERE tenant='alpha'"));
+ }finally{sqlite.close();}
+});
+test("revocation terminal, no delete or silent re-adoption",async()=>{
+ const {db,sqlite}=setup();try{
+ await adoptGrant(db,initial,approval("adopt"));
+ assert.deepEqual(await transitionGrant(db,scope,1,{kind:"revoke"},approval("revoke")),{version:2,state:"revoked"});
+ assert.equal((await observeGrant(db,scope,now))?.state,"revoked");
+ await assert.rejects(transitionGrant(db,scope,2,{kind:"renew",expiresAt:now+900},approval("renew")),/GRANT_CONFLICT/);
+ await assert.rejects(adoptGrant(db,initial,approval("readopt")),/GRANT_CONFLICT/);
+ assert.throws(()=>sqlite.exec("DELETE FROM backup_grant"));
+ }finally{sqlite.close();}
+});
+test("invalid scope, unbounded expiry, malformed approval rejected before write",async()=>{
+ const {db,sqlite}=setup();try{
+ for(const g of [{...initial,tenant:"backup-canary-a"},{...initial,repository:"../other"},{...initial,expiresAt:now+2592001},{...initial,maxObjects:0},{...initial,transportSha256:"raw-fixture"}])
+ await assert.rejects(adoptGrant(db,g,approval("invalid")));
+ await assert.rejects(adoptGrant(db,initial,approval("")));
+ assert.equal(sqlite.prepare("SELECT count(*) AS n FROM backup_grant").get()?.n,0);
+ }finally{sqlite.close();}
+});
