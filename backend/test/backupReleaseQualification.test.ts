@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {qualifyRelease,type ReleaseProof} from "../src/backupReleaseQualification.ts";
+import {qualifyRelease,historicalMetadataEvidence,type ReleaseProof} from "../src/backupReleaseQualification.ts";
 const now=1800000000;
 const old="00000000-0000-4000-8000-000000000001",next="00000000-0000-4000-8000-000000000002";
 const scope={tenant:"virtual-learn",repository:"authority"};
@@ -23,4 +23,17 @@ test("provider permission and traffic drainage are independent of green CI",()=>
  }
  const p=fixture();p.activeVersionIds=[old];
  assert.equal(qualifyRelease(p,now).ready,false);
+});
+
+test("provider metadata never proves legacy grant absence or expiry",()=>{
+ for(const [bindings,metadata] of [
+  [[{name:"BACKUP_REPOSITORIES_JSON",type:"secret_text"}],"bindings-present"],
+  [[],"bindings-not-listed"],[null,"unknown"],[[{name:"x"}],"unknown"]
+ ] as const){
+  const r=historicalMetadataEvidence(old,scope.tenant,scope.repository,bindings);
+  assert.equal(r.metadata,metadata);
+  assert.equal(r.proof.authorization,"unknown");
+  const p=fixture();p.versions[0]=r.proof;
+  assert.equal(qualifyRelease(p,now).ready,false);
+ }
 });
