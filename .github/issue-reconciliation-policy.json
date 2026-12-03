@@ -3,6 +3,6 @@
   "reviewerIds": [
     86088743
   ],
-  "ciWorkflow": ".github/workflows/ci.yml",
+  "ciWorkflow": ".github/workflows/backend-ci.yml",
   "mergeDrivenImplementation": true
 }
