@@ -36,6 +36,10 @@ jobs:
         timeout-minutes: 8
         working-directory: backend
         run: node scripts/private-document-local.mjs
+      - name: Isolated private grant service-binding canary
+        timeout-minutes: 2
+        working-directory: backend
+        run: node scripts/backup-grant-binding-local.mjs
       - name: Wrangler dry run
         working-directory: backend
         run: npx wrangler deploy --config wrangler.production.jsonc --dry-run
