@@ -32,9 +32,13 @@ jobs:
           sudo systemd-run --scope --quiet --collect -p MemoryMax=256M -p MemorySwapMax=0 -p CPUQuota=50% -p TasksMax=64 -p RuntimeMaxSec=30s python3 "$PWD/clients/restic-backup.py" --probe
       - name: Install real Restic client for isolated canary
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends restic && restic version
+      - name: Pull reviewed PostgreSQL image for isolated Restic roundtrip
+        run: docker pull --platform linux/amd64 postgres@sha256:d755a91aff87574a57060f86ecc0d55f83ccb51ceec6ec6f904c1210d018d998
       - name: Isolated local Worker D1/R2 HTTP canary
         timeout-minutes: 8
         working-directory: backend
+        env:
+          STORAGE_PG_BACKUP_PROBE: isolated-postgres-restic
         run: node scripts/private-document-local.mjs
       - name: Isolated private grant service-binding canary
         timeout-minutes: 2
