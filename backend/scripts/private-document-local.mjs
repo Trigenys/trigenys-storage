@@ -19,7 +19,7 @@ for(const k of ["PATH","HOME","USERPROFILE","SYSTEMROOT","TEMP","TMP","TMPDIR","
 }
 cleanEnv.CI="true";cleanEnv.WRANGLER_SEND_METRICS="false";
 const orgA=randomUUID(),orgB=randomUUID();
-const backupSecret=randomBytes(32).toString("hex"), otherSecret=randomBytes(32).toString("hex");
+const backupSecret=randomBytes(32).toString("hex"), otherSecret=randomBytes(32).toString("hex"), bundleSecret=randomBytes(32).toString("hex");
 // Isolated fixture performs several full checks/restores in a single minute.
 // Explicit fixture-only budget; production defaults and rate-limit tests unchanged.
 const grant=(secret)=>({transportSecretSha256:createHash("sha256").update(secret).digest("hex"),maxBytes:64*1024*1024,maxObjects:1000,maxObjectBytes:32*1024*1024,mode:"append-only",maxRequestsPerMinute:240,maxRequestsPerDay:5000});
@@ -48,7 +48,7 @@ try{
   compatibility_date:"2026-10-01",workers_dev:false,
   d1_databases:[{binding:"DB",database_name:"storage-local-canary",database_id:"00000000-0000-4000-8000-000000000001",migrations_dir:path.join(backend,"migrations")}],
   r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"storage-local-canary"}],
-  vars:{BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(backupSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
+  vars:{BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(bundleSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}},"fixture-c":{backupRepositories:{daily:grant(backupSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
    ["storage-canary:"+orgA]:{secret:secretA,maxBytes:8388608},
    ["storage-canary:"+orgB]:{secret:secretB,maxBytes:8388608}
   })},triggers:{crons:[]}
@@ -70,8 +70,8 @@ try{
   STORAGE_CANARY_ORG_A:orgA,STORAGE_CANARY_ORG_B:orgB,STORAGE_CANARY_SECRET_A:secretA,STORAGE_CANARY_SECRET_B:secretB
  },120000,"inherit");
  // Real Restic client against the same isolated workerd/R2/D1 runtime.
- const repo=origin+"/v1/backup-repositories/fixture-a/daily/";
- const env={...cleanEnv,RESTIC_REPOSITORY:"rest:"+repo,RESTIC_REST_USERNAME:"fixture-a",RESTIC_REST_PASSWORD:backupSecret,RESTIC_PASSWORD:randomBytes(32).toString("hex"),RESTIC_CACHE_DIR:path.join(tmp,"restic-cache")};
+ const repo=origin+"/v1/backup-repositories/fixture-c/daily/";
+ const env={...cleanEnv,RESTIC_REPOSITORY:"rest:"+repo,RESTIC_REST_USERNAME:"fixture-c",RESTIC_REST_PASSWORD:backupSecret,RESTIC_PASSWORD:randomBytes(32).toString("hex"),RESTIC_CACHE_DIR:path.join(tmp,"restic-cache")};
  const input=path.join(tmp,"input.bin"),output=path.join(tmp,"restore");
  await writeFile(input,randomBytes(1024*1024));
  await run("restic",["init"],env,60000,"inherit");
@@ -80,7 +80,7 @@ try{
  await run("restic",["restore","latest","--target",output],env,60000,"inherit");
  const {readFile,chmod}=await import("node:fs/promises");
  assert.deepEqual(await readFile(path.join(output,input)),await readFile(input));
- const auth="Basic "+Buffer.from("fixture-a:"+backupSecret).toString("base64");
+ const auth="Basic "+Buffer.from("fixture-c:"+backupSecret).toString("base64");
  const wrong=await fetch(origin+"/v1/backup-repositories/fixture-b/daily/config",{headers:{authorization:auth}});assert.equal(wrong.status,401);
  const cfg=await fetch(repo+"config",{headers:{authorization:auth}});assert.equal(cfg.status,200);const raw=await cfg.arrayBuffer();
  const range=await fetch(repo+"config",{headers:{authorization:auth,range:"bytes=0-7"}});assert.equal(range.status,206);assert.deepEqual(new Uint8Array(await range.arrayBuffer()),new Uint8Array(raw.slice(0,8)));
@@ -89,10 +89,17 @@ try{
  assert.equal((await fetch(repo,{method:"DELETE",headers:{authorization:auth}})).status,403);
  assert.equal((await fetch(repo+"config",{method:"DELETE",headers:{authorization:auth}})).status,403);
  // Exercise the shared client itself against the same real repository, not another implementation.
- const transport=path.join(tmp,"transport-password"),password=path.join(tmp,"repository-password"),sharedConfig=path.join(tmp,"backup-config.json");
+ const transport=path.join(tmp,"basic-transport-password"),password=path.join(tmp,"basic-repository-password"),sharedConfig=path.join(tmp,"backup-config.json");
  await writeFile(transport,backupSecret+"\n",{mode:0o600});await writeFile(password,env.RESTIC_PASSWORD+"\n",{mode:0o600});
  await chmod(input,0o600);
- await run("python3",["-c","import importlib.util,os,sys,json,shutil,hashlib; from pathlib import Path; q=Path(sys.argv[1]); exe=Path(shutil.which('restic')).resolve(); p=Path(sys.argv[2]); d=dict(schema=1,origin=sys.argv[3],tenant='fixture-a',repository='daily',resticBinary=str(exe),resticSha256=hashlib.sha256(exe.read_bytes()).hexdigest(),transportPasswordFile=sys.argv[4],repositoryPasswordFile=sys.argv[5]); p.write_text(json.dumps(d)); p.chmod(0o600); spec=importlib.util.spec_from_file_location('backup',q); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); exe,env,_=m.config(p,fixture=True); r=m.backup(exe,env,[Path(sys.argv[6])],'shared-client',full_check=True); assert r['byteRoundTrip']; print('PASS shared backup client against real Restic REST')",path.resolve(backend,"../clients/restic-backup.py"),sharedConfig,origin,transport,password,input],cleanEnv,120000,"inherit");
+ await run("python3",["-c","import importlib.util,os,sys,json,shutil,hashlib; from pathlib import Path; q=Path(sys.argv[1]); exe=Path(shutil.which('restic')).resolve(); p=Path(sys.argv[2]); d=dict(schema=1,origin=sys.argv[3],tenant='fixture-c',repository='daily',resticBinary=str(exe),resticSha256=hashlib.sha256(exe.read_bytes()).hexdigest(),transportPasswordFile=sys.argv[4],repositoryPasswordFile=sys.argv[5]); p.write_text(json.dumps(d)); p.chmod(0o600); spec=importlib.util.spec_from_file_location('backup',q); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); exe,env,_=m.config(p,fixture=True); r=m.backup(exe,env,[Path(sys.argv[6])],'shared-client',full_check=True); assert r['byteRoundTrip']; print('PASS shared backup client against real Restic REST')",path.resolve(backend,"../clients/restic-backup.py"),sharedConfig,origin,transport,password,input],cleanEnv,120000,"inherit");
+ // Independent fixture A for the recovery/PostgreSQL scenario. Its rate budget
+ // is not consumed by the earlier basic HTTP + shared-client regression.
+ const bundleEnv={...cleanEnv,RESTIC_REPOSITORY:"rest:"+origin+"/v1/backup-repositories/fixture-a/daily/",RESTIC_REST_USERNAME:"fixture-a",RESTIC_REST_PASSWORD:bundleSecret,RESTIC_PASSWORD:randomBytes(32).toString("hex"),RESTIC_CACHE_DIR:path.join(tmp,"bundle-cache")};
+ await run("restic",["init","--repository-version=2"],bundleEnv,60000,"inherit");
+ await writeFile(path.join(tmp,"transport-password"),bundleSecret+"\n",{mode:0o600});
+ await writeFile(path.join(tmp,"repository-password"),bundleEnv.RESTIC_PASSWORD+"\n",{mode:0o600});
+ console.log("PASS independent synthetic request budgets for basic and recovery scenarios");
  await writeFile(path.join(tmp,"anchor-transport"),otherSecret+"\n",{mode:0o600});
  console.log("START isolated recovery bundle and independent anchor canary");
  await run("python3",[path.resolve(backend,"../clients/test_recovery_bundle_local.py"),origin,tmp],cleanEnv,180000,"inherit");
