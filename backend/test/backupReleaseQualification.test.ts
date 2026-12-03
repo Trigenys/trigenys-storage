@@ -13,7 +13,7 @@ test("all exact historical proofs and sole active registry version required",()=
  assert.equal(qualifyRelease(p,now).ready,false);
 });
 test("unknown, partial and duplicate version inventory never authorizes cutover",()=>{
- for(const mutate of [(p:ReleaseProof)=>p.inventoryComplete=false,p=>p.versions.pop(),p=>p.eligibleVersionIds.push(old),p=>p.versions[1].versionId=old,p=>p.versions[0].tenant="insight",p=>p.observedAt=now-301,p=>p.activeVersionIds=[old,next]]){
+ for(const mutate of [(p:ReleaseProof)=>p.inventoryComplete=false,(p:ReleaseProof)=>p.versions.pop(),(p:ReleaseProof)=>p.eligibleVersionIds.push(old),(p:ReleaseProof)=>p.versions[1].versionId=old,(p:ReleaseProof)=>p.versions[0].tenant="insight",(p:ReleaseProof)=>p.observedAt=now-301,(p:ReleaseProof)=>p.activeVersionIds=[old,next]]){
   const p=fixture();mutate(p);assert.equal(qualifyRelease(p,now).ready,false);
  }
 });
