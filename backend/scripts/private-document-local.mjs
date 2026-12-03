@@ -76,7 +76,7 @@ try{
  await run("restic",["backup",input],env,60000,"inherit");
  await run("restic",["check","--read-data"],env,60000,"inherit");
  await run("restic",["restore","latest","--target",output],env,60000,"inherit");
- const {readFile}=await import("node:fs/promises");
+ const {readFile,chmod}=await import("node:fs/promises");
  assert.deepEqual(await readFile(path.join(output,input)),await readFile(input));
  const auth="Basic "+Buffer.from("fixture-a:"+backupSecret).toString("base64");
  const wrong=await fetch(origin+"/v1/backup-repositories/fixture-b/daily/config",{headers:{authorization:auth}});assert.equal(wrong.status,401);
@@ -86,6 +86,11 @@ try{
  const overwrite=await fetch(repo+"config",{method:"POST",headers:{authorization:auth},body:Buffer.from("different")});assert.equal(overwrite.status,409);
  assert.equal((await fetch(repo,{method:"DELETE",headers:{authorization:auth}})).status,403);
  assert.equal((await fetch(repo+"config",{method:"DELETE",headers:{authorization:auth}})).status,403);
+ // Exercise the shared client itself against the same real repository, not another implementation.
+ const transport=path.join(tmp,"transport-password"),password=path.join(tmp,"repository-password"),sharedConfig=path.join(tmp,"backup-config.json");
+ await writeFile(transport,backupSecret+"\n",{mode:0o600});await writeFile(password,env.RESTIC_PASSWORD+"\n",{mode:0o600});
+ await chmod(input,0o600);
+ await run("python3",["-c","import importlib.util,os,sys,json,shutil,hashlib; from pathlib import Path; q=Path(sys.argv[1]); exe=Path(shutil.which('restic')).resolve(); p=Path(sys.argv[2]); d=dict(schema=1,origin=sys.argv[3],tenant='fixture-a',repository='daily',resticBinary=str(exe),resticSha256=hashlib.sha256(exe.read_bytes()).hexdigest(),transportPasswordFile=sys.argv[4],repositoryPasswordFile=sys.argv[5]); p.write_text(json.dumps(d)); p.chmod(0o600); spec=importlib.util.spec_from_file_location('backup',q); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); exe,env,_=m.config(p,fixture=True); r=m.backup(exe,env,[Path(sys.argv[6])],'shared-client',full_check=True); assert r['byteRoundTrip']; print('PASS shared backup client against real Restic REST')",path.resolve(backend,"../clients/restic-backup.py"),sharedConfig,origin,transport,password,input],cleanEnv,120000,"inherit");
  console.log("PASS real Restic init/backup/check/restore, isolation, ranges and immutable retry");
  console.log("PASS local workerd/D1/R2 HTTP canary (emulators, not hosted Cloudflare)");
 }finally{

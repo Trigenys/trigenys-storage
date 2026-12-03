@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import {test} from "node:test";
+import {DatabaseSync} from "node:sqlite";
+import {readFileSync} from "node:fs";
+import {createHash} from "node:crypto";
+import worker,{type Env} from "../src/worker.ts";
+const sha=(b:string|Uint8Array)=>createHash("sha256").update(b).digest("hex");
+const a="fixture-alpha-transport-secret-0123456789",b="fixture-beta-transport-secret-0123456789";
+const grant=(secret:string,mode="append-only",maxBytes=64,maxObjects=4)=>({transportSecretSha256:sha(secret),mode,maxBytes,maxObjects,maxObjectBytes:32});
+function setup(){
+ const db=new DatabaseSync(":memory:");
+ db.exec(readFileSync(new URL("../migrations/0006_backup_repository.sql",import.meta.url),"utf8"));
+ const objects=new Map<string,ArrayBuffer>();let lose=false,puts=0;
+ const env:Env={BACKUP_REPOSITORIES_ENABLED:"true",TENANT_CONFIG_JSON:JSON.stringify({alpha:{backupRepositories:{daily:grant(a)}},beta:{backupRepositories:{daily:grant(b)}}}),
+ DB:{prepare(sql){let args:string[]=[];const stmt={bind(...values:unknown[]){args=values as string[];return stmt;},
+ async first<T>(){return(db.prepare(sql).get(...args)??null) as T|null;},async all<T>(){return{results:db.prepare(sql).all(...args) as T[]};},
+ async run(){return{meta:{changes:Number(db.prepare(sql).run(...args).changes)}};}};return stmt;}},
+ MEDIA_BUCKET:{async put(key,body,opts){assert.equal(opts?.onlyIf?.etagDoesNotMatch,"*");if(objects.has(key))return null;objects.set(key,body.slice(0));puts++;if(lose){lose=false;throw Error("lost R2 reply");}return{};},async get(key){const body=objects.get(key);return body?{size:body.byteLength,body:new Response(body).body!}:null;},async delete(key){objects.delete(key);}}};
+ const call=(tail:string,method="GET",body?:string,opts:{tenant?:string;user?:string;secret?:string;headers?:Record<string,string>}={})=>worker.fetch(new Request("https://storage.test/v1/backup-repositories/"+(opts.tenant??"alpha")+"/daily/"+tail,{method,body,headers:{authorization:"Basic "+Buffer.from((opts.user??"alpha")+":"+(opts.secret??a)).toString("base64"),...opts.headers}}),env);
+ const put=(kind:string,body:string)=>call(kind+"/"+sha(body),"POST",body);
+ return{env,db,objects,call,put,lose:()=>{lose=true;},puts:()=>puts,close:()=>db.close()};
+}
+test("backup authorization, opt-in, immutability, v1/v2 and range contract",async()=>{const s=setup();try{
+ s.env.BACKUP_REPOSITORIES_ENABLED="false";assert.equal((await s.call("config")).status,404);s.env.BACKUP_REPOSITORIES_ENABLED="true";
+ assert.equal((await s.call("config","POST","config")).status,200);
+ assert.equal((await s.call("config","POST","changed")).status,409);
+ assert.equal((await s.call("config","GET",undefined,{tenant:"beta"})).status,401);
+ assert.equal((await s.call("config","GET",undefined,{headers:{origin:"https://browser.test"}})).status,403);
+ assert.equal((await s.call("config","HEAD")).headers.get("content-length"),"6");
+ const r=await s.call("config","GET",undefined,{headers:{range:"bytes=2-4"}});assert.equal(r.status,206);assert.equal(await r.text(),"nfi");assert.equal(r.headers.get("cache-control"),"private, no-store");
+ assert.equal((await s.call("config","GET",undefined,{headers:{range:"bytes=100-"}})).status,416);
+ assert.equal((await s.put("data","pack")).status,200);
+ assert.deepEqual(await (await s.call("data/")).json(),[sha("pack")]);
+ assert.deepEqual(await(await s.call("data/","GET",undefined,{headers:{accept:"application/vnd.x.restic.rest.v2"}})).json(),[{name:sha("pack"),size:4}]);
+ assert.equal((await s.call("data/"+sha("pack"),"DELETE")).status,403);
+ assert.equal((await s.call("","DELETE")).status,403);
+ assert.equal((await s.call("data/"+sha("different"),"POST","pack")).status,400);
+ s.env.TENANT_CONFIG_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a)}},beta:{backupRepositories:{daily:grant(a)}}});
+ assert.equal((await s.call("config")).status,401);
+}finally{s.close();}});
+test("atomic quota reservations include pending and concurrent writes, exact retry reconciles lost reply",async()=>{const s=setup();try{
+ s.env.TENANT_CONFIG_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a,"append-only",9,2)}}});
+ s.lose();assert.equal((await s.put("data","aaaa")).status,503);
+ assert.equal((await s.call("data/"+sha("aaaa"))).status,404);
+ assert.deepEqual(await(await s.call("data/")).json(),[]);
+ const results=await Promise.all([s.put("data","bbbb"),s.put("data","cccc")]);assert.deepEqual(results.map(x=>x.status).sort(),[200,507]);
+ assert.equal((await s.put("data","aaaa")).status,200);assert.equal(s.puts(),2);
+ assert.equal((await s.put("data","aaaa")).status,200);assert.equal(s.puts(),2);
+ const key=[...s.objects.keys()].find(k=>k.endsWith(sha("aaaa")))!;new Uint8Array(s.objects.get(key)!)[0]^=1;
+ assert.equal((await s.call("data/"+sha("aaaa"))).status,503);
+ s.objects.delete(key);assert.equal((await s.call("data/"+sha("aaaa"))).status,503);
+}finally{s.close();}});
+test("lock tombstones, read-only and explicit maintenance scopes",async()=>{const s=setup();try{
+ assert.equal((await s.put("locks","lock")).status,200);
+ assert.equal((await s.call("locks/"+sha("lock"),"DELETE")).status,200);
+ assert.equal((await s.put("locks","lock")).status,409);
+ assert.equal((await s.call("locks/"+sha("lock"))).status,404);
+ assert.equal((await s.put("snapshots","snapshot")).status,200);
+ s.env.TENANT_CONFIG_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a,"read-only")}}});
+ assert.equal((await s.call("snapshots/"+sha("snapshot"))).status,200);
+ assert.equal((await s.put("data","other")).status,403);
+ assert.equal((await s.call("snapshots/"+sha("snapshot"),"DELETE")).status,403);
+ s.env.TENANT_CONFIG_JSON=JSON.stringify({alpha:{backupRepositories:{daily:grant(a,"maintenance")}}});
+ assert.equal((await s.call("snapshots/"+sha("snapshot"),"DELETE")).status,200);
+ assert.equal((await s.call("snapshots/"+sha("snapshot"),"DELETE")).status,200);
+ assert.equal((await s.call("snapshots/"+sha("snapshot"))).status,404);
+}finally{s.close();}});

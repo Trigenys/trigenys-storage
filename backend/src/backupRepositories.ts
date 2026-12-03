@@ -8,6 +8,7 @@ const HEX=/^[0-9a-f]{64}$/;
 const KINDS=["data","keys","locks","snapshots","index"];
 const MAX_OBJECT=32*1024*1024;
 const MAX_OBJECTS=10000;
+const MAX_REGISTRY_ROWS=100000; // includes tombstones, bounds abandoned/replayed identities
 type Row={object_key:string;sha256:string;size_bytes:number;state:"pending"|"ready"|"deleting"|"deleted"};
 type Grant={transportSecretSha256:string;maxBytes:number;maxObjects:number;maxObjectBytes:number;mode:"append-only"|"read-only"|"maintenance"};
 type Scope=[string,string,string,string];
@@ -106,14 +107,19 @@ export async function backupRepositories(request:Request,env:Env,equal:(a:string
    if(s[2]!=="config"&&s[3]!==sha)return reply(400);
    // Single D1 statement serializes reservations, including in-flight uploads.
    // Existing retries are matched below; pending rows count until reconciled.
-   await env.DB.prepare("INSERT OR IGNORE INTO backup_object(tenant,repository,kind,name,object_key,sha256,size_bytes,state) SELECT ?,?,?,?,?,?,?,'pending' WHERE (SELECT count(*) FROM backup_object WHERE tenant=? AND repository=? AND state!='deleted') < ? AND (SELECT coalesce(sum(size_bytes),0) FROM backup_object WHERE tenant=? AND repository=? AND state!='deleted') + ? <= ?").bind(...s,key(s),sha,bytes.byteLength,tenant,repo,g.maxObjects,tenant,repo,bytes.byteLength,g.maxBytes).run();
+   await env.DB.prepare("INSERT OR IGNORE INTO backup_object(tenant,repository,kind,name,object_key,sha256,size_bytes,state) SELECT ?,?,?,?,?,?,?,'pending' WHERE (SELECT count(*) FROM backup_object WHERE tenant=? AND repository=?) < ? AND (SELECT count(*) FROM backup_object WHERE tenant=? AND repository=? AND state!='deleted') < ? AND (SELECT coalesce(sum(size_bytes),0) FROM backup_object WHERE tenant=? AND repository=? AND state!='deleted') + ? <= ?").bind(...s,key(s),sha,bytes.byteLength,tenant,repo,MAX_REGISTRY_ROWS,tenant,repo,g.maxObjects,tenant,repo,bytes.byteLength,g.maxBytes).run();
    const row=await lookup(env,s);
    if(!row)return reply(507);
    if(!consistent(s,row)||row.sha256!==sha||row.size_bytes!==bytes.byteLength||!["pending","ready"].includes(row.state))return reply(409);
    if(row.state==="pending")await env.MEDIA_BUCKET.put(row.object_key,bytes,{onlyIf:{etagDoesNotMatch:"*"},sha256:sha,httpMetadata:{contentType:"application/octet-stream"}});
    if(!await verified(env,s,row))return reply(503);
    await env.DB.prepare("UPDATE backup_object SET state='ready' WHERE tenant=? AND repository=? AND kind=? AND name=? AND state='pending'").bind(...s).run();
-   return reply((await lookup(env,s))?.state==="ready"?200:409);
+   const final=await lookup(env,s);
+   if(final?.state==="ready")return reply(200);
+   // A concurrent lock/maintenance deletion may have won after this writer's
+   // conditional put. A tombstone never becomes readable or reusable.
+   if(final?.state==="deleted"||final?.state==="deleting")await env.MEDIA_BUCKET.delete(row.object_key);
+   return reply(409);
   }
   if(method==="GET"||method==="HEAD"){
    const row=await lookup(env,s);if(!row||row.state!=="ready")return reply(404);
