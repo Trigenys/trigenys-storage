@@ -6,7 +6,8 @@ import {createHash} from "node:crypto";
 import worker,{equalSecrets,type Env} from "../src/worker.ts";
 import {backupRepositories} from "../src/backupRepositories.ts";
 import {adoptExistingGrant,resolveCandidateGrant} from "../src/backupGrantResolver.ts";
-import {transitionGrant} from "../src/backupGrantLifecycle.ts";
+import {adoptGrant,transitionGrant} from "../src/backupGrantLifecycle.ts";
+import registryOnly from "../src/backupRegistryOnly.ts";
 const sha=(b:string|Uint8Array)=>createHash("sha256").update(b).digest("hex");
 const a="fixture-alpha-transport-secret-0123456789",b="fixture-beta-transport-secret-0123456789";
 const grant=(secret:string,mode="append-only",maxBytes=64,maxObjects=4)=>({transportSecretSha256:sha(secret),mode,maxBytes,maxObjects,maxObjectBytes:32});
@@ -120,4 +121,30 @@ test("actual REST handler cutover: old inventory cannot resurrect revoked grant;
  const failed=await backupRepositories(new Request("https://fixture.test/v1/backup-repositories/alpha/daily/config",{headers:{authorization:"Basic "+Buffer.from("alpha:"+a).toString("base64")}}),s.env,equalSecrets,async()=>{throw Error("fixture unavailable")});
  assert.equal(failed.status,401);
  }finally{s.close();}
+});
+
+test("registry-only candidate has separate data plane and never accepts old grants",async()=>{
+ const old=setup(),fresh=setup();try{
+ fresh.db.exec(readFileSync(new URL("../migrations/0007_backup_grant_lifecycle.sql",import.meta.url),"utf8"));
+ const now=Math.floor(Date.now()/1000),scope={tenant:"alpha",repository:"daily"};
+ const newSecret="fixture-new-transport-secret-0123456789";
+ assert.equal((await old.call("config","POST","old")).status,200);
+ const env={BACKUP_REGISTRY:fresh.env.DB,BACKUP_BUCKET:fresh.env.MEDIA_BUCKET};
+ const call=(secret:string,method="GET",body?:string)=>registryOnly.fetch(new Request("https://fixture.test/v1/backup-repositories/alpha/daily/config",{method,body,headers:{authorization:"Basic "+Buffer.from("alpha:"+secret).toString("base64")}}),env);
+ assert.equal((await call(a)).status,401);
+ assert.equal((await call(newSecret,"POST","new")).status,401);
+ // Synthetic fixture only, not a migration or authorization to provision.
+ await adoptGrant(fresh.env.DB,{...scope,transportSha256:sha(newSecret),maxBytes:64,maxObjects:4,maxObjectBytes:32,maxRequestsPerMinute:120,maxRequestsPerDay:5000,expiresAt:now+600},{approvalId:"fixture-only",now});
+ assert.equal((await call(a)).status,401);
+ assert.equal((await call(newSecret)).status,404);
+ assert.equal((await call(newSecret,"POST","new")).status,200);
+ assert.equal(await(await call(newSecret)).text(),"new");
+ assert.equal(await(await old.call("config")).text(),"old");
+ assert.equal((await old.call("config","GET",undefined,{secret:newSecret})).status,401);
+ await transitionGrant(fresh.env.DB,scope,1,{kind:"revoke"},{approvalId:"fixture-revoke",now});
+ assert.equal((await call(newSecret)).status,401);
+ assert.equal((await old.call("config")).status,200);
+ assert.equal(fresh.objects.size,1);assert.equal(old.objects.size,1);
+ assert.equal((await registryOnly.fetch(new Request("https://fixture.test/v1/media/alpha/object"),env)).status,404);
+ }finally{old.close();fresh.close();}
 });
