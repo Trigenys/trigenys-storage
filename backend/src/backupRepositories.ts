@@ -10,14 +10,14 @@ const MAX_OBJECT=32*1024*1024;
 const MAX_OBJECTS=10000;
 const MAX_REGISTRY_ROWS=100000; // includes tombstones, bounds abandoned/replayed identities
 type Row={object_key:string;sha256:string;size_bytes:number;state:"pending"|"ready"|"deleting"|"deleted"};
-type Grant={transportSecretSha256:string;maxBytes:number;maxObjects:number;maxObjectBytes:number;maxRequestsPerMinute?:number;maxRequestsPerDay?:number;expiresAt?:number;mode:"append-only"|"read-only"|"maintenance"};
+export type Grant={transportSecretSha256:string;maxBytes:number;maxObjects:number;maxObjectBytes:number;maxRequestsPerMinute?:number;maxRequestsPerDay?:number;expiresAt?:number;mode:"append-only"|"read-only"|"maintenance"};
 type Scope=[string,string,string,string];
 type AllStatement=DatabaseStatement & {all<T>():Promise<{results:T[]}>};
 const headers={"cache-control":"private, no-store","x-content-type-options":"nosniff","cross-origin-resource-policy":"same-origin"};
 const reply=(status:number,body:BodyInit|null=null,extra:Record<string,string>={})=>new Response(body,{status,headers:{...headers,...extra}});
 const hash=async(bytes:ArrayBuffer)=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),b=>b.toString(16).padStart(2,"0")).join("");
 const shaText=(s:string)=>hash(new TextEncoder().encode(s).buffer);
-function validGrant(g:unknown):g is Grant{
+export function validGrant(g:unknown):g is Grant{
  if(!g||typeof g!=="object"||Array.isArray(g))return false;
  const a=g as Grant;
  return typeof a.transportSecretSha256==="string"&&HEX.test(a.transportSecretSha256)
