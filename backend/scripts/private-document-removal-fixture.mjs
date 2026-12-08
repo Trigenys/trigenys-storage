@@ -294,12 +294,26 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
  const receipt=await finalize(positive,true);
  check("actual-local-r2-absence-and-receipt",receipt.state==="receipted"&&typeof receipt.receipt_id==="string"&&!await present(positive));
  check("receipt-replay-stable",JSON.stringify(await finalize(positive,false))===JSON.stringify(receipt));
+ // Reuse the pre-existing ambiguous witness; no additional removal.
+ // Admission precedes the existing R2 operation. Discard its acknowledgement
+ // and introduce a hold in the unresolved receipt window.
+ const uncertaintyChecks=[];
+ const uncertaintyCheck=(name,v)=>{ensure(v,name);uncertaintyChecks.push(name);};
+ uncertaintyCheck("uncertain-witness-exact-admission",await claim(uncertain)&&await admit(uncertain));
  check("ambiguous-intent-durable",await start(uncertain));
  await env.MEDIA_BUCKET.delete(uncertain.key);
  // Deliberately discard acknowledgement to model the crash/receipt gap.
+ uncertaintyCheck("hold-during-unresolved-receipt-window-pending",await requestHold(uncertain)==="pending_review");
+ uncertaintyCheck("pending-hold-not-represented-as-protected-bytes",(await observePrivateProtection(db,protectionScope(uncertain)))?.activeHolds===0&&!await present(uncertain));
  const missing=await finalize(uncertain,false);
  check("absence-without-ack-is-uncertain",missing.state==="uncertain"&&missing.receipt_id===null&&!await present(uncertain));
  check("uncertainty-replay-never-fabricates-receipt",(await finalize(uncertain,true)).state==="uncertain");
+ const unresolved=await get(`SELECT a.request_id AS admission,h.outcome,r.state,r.receipt_id
+   FROM gc_local_order_admission a JOIN gc_local_order_hold h ON h.generation=a.generation
+   JOIN gc_local_removal_fixture r ON (r.generation,r.request_id)=(a.generation,a.request_id)
+   WHERE a.generation=? AND a.request_id=?`,uncertain.generation,uncertain.request);
+ uncertaintyCheck("exact-pending-hold-and-uncertain-journal",unresolved?.admission===uncertain.request&&unresolved.outcome==="pending_review"&&unresolved.state==="uncertain"&&unresolved.receipt_id===null);
+ uncertaintyCheck("uncertain-hold-blocks-readmission",!await admit(uncertain));
  check("held-object-still-present",await present(held));
  check("revoked-read-still-denied",(await positive.call("","GET")).status===404);
  check("revoked-reupload-still-denied",(await positive.call("","PUT",pdf)).status===409);
@@ -338,5 +352,6 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
   ordering:{cases:orderChecks.length,checks:orderChecks,concurrentAdmissionWon:won,concurrentHoldOutcome:holdOutcome,actualD1:true,allBytesPreserved:true,holdChangeCounts,providerInFlightOrderingQualified:false},
   contextBinding:{enabled:bound,cases:contextChecks.length,checks:contextChecks,consumerReferenceGraphCertified:false},
   orderingContext:{enabled:orderBound,cases:handoffChecks.length,checks:handoffChecks,distributedOrderingQualified:false},
+  uncertaintyReview:{cases:uncertaintyChecks.length,checks:uncertaintyChecks,actualLocalR2:true,modeledLostAcknowledgement:true,actualConcurrentIoQualified:false,productionApproved:false,quotaReleaseAuthorized:false},
   productionApproved:false,quotaReleaseAuthorized:false};
 }
