@@ -56,7 +56,7 @@ try{
   if(new URL(request.url).pathname!=="/__local-removal-fixture")return worker.fetch(request,env);
   if(request.method!=="POST"||request.headers.get("x-fixture-token")!==${JSON.stringify(fixtureToken)}||invoked)return new Response(null,{status:404});
   invoked=true;
-  try{return Response.json(await qualifyLocalRemoval(env,${JSON.stringify(orgA)},${JSON.stringify(secretA)},${JSON.stringify(fixtureSigningJwk)},${JSON.stringify(receiptChallenge)}));}
+  try{return Response.json(await qualifyLocalRemoval(env,${JSON.stringify(orgA)},${JSON.stringify(secretA)},${JSON.stringify(fixtureSigningJwk)},${JSON.stringify(receiptChallenge)},async identity=>({...identity,referenceRevision:"7",protectionRevision:0,fixturePolicy:"synthetic-foundation-v1"})));}
   catch(e){return Response.json({result:"FAIL",reason:e instanceof Error?e.message:"unknown"},{status:500});}
  }};
  `,{mode:0o600});
@@ -65,7 +65,7 @@ try{
   compatibility_date:"2026-10-01",workers_dev:false,
   d1_databases:[{binding:"DB",database_name:"storage-local-canary",database_id:"00000000-0000-4000-8000-000000000001",migrations_dir:path.join(backend,"migrations")}],
   r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"storage-local-canary"}],
-  vars:{LOCAL_REMOVAL_FIXTURE:"isolated-synthetic-only",BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(bundleSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}},"fixture-c":{backupRepositories:{daily:grant(backupSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_GC_ADMISSION_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
+  vars:{LOCAL_REMOVAL_FIXTURE:"isolated-synthetic-only",LOCAL_REMOVAL_CONTEXT:"isolated-context-only",BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(bundleSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}},"fixture-c":{backupRepositories:{daily:grant(backupSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_GC_ADMISSION_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
    ["storage-canary:"+orgA]:{secret:secretA,maxBytes:8388608},
    ["storage-canary:"+orgB]:{secret:secretB,maxBytes:8388608}
   })},triggers:{crons:[]}
@@ -137,14 +137,23 @@ try{
  // Independent consumer verification using the runner-held public key and
  // exact D1 journal row, not a key or expected identity supplied by the token.
  assert.equal(removalReport.signedFixtureReceipt,true);
+ assert.equal(removalReport.contextBinding.enabled,true);
+ assert.equal(removalReport.contextBinding.cases,8);
+ assert.equal(removalReport.contextBinding.consumerReferenceGraphCertified,false);
  const evidenceRows=(await protectionSql("SELECT r.*,s.token FROM gc_local_removal_fixture r LEFT JOIN gc_local_signed_receipt s ON r.receipt_id=s.receipt_id ORDER BY r.state"))[0].results;
  assert.equal(evidenceRows.length,2);
  const positive=evidenceRows.find(x=>x.state==="receipted"),uncertain=evidenceRows.find(x=>x.state==="uncertain");
  assert.ok(positive?.token);assert.equal(uncertain?.token,null);assert.equal(uncertain?.receipt_id,null);
- const expected={schema:1,scope:JSON.parse(positive.scope_json),generation:positive.generation,requestId:positive.request_id,
+ const expected={schema:2,scope:JSON.parse(positive.scope_json),generation:positive.generation,requestId:positive.request_id,
   receiptId:positive.receipt_id,sha256:positive.sha256,sizeBytes:positive.size_bytes,outcome:"observed_local_absence",
-  challenge:receiptChallenge,fixtureOnly:true,removalAuthorized:false,quotaReleaseAuthorized:false};
+  challenge:receiptChallenge,fixtureOnly:true,removalAuthorized:false,quotaReleaseAuthorized:false,
+  referenceRevision:"7",protectionRevision:0,fixturePolicy:"synthetic-foundation-v1"};
  assert.equal(expected.scope[0],"storage-canary");assert.equal(expected.scope[1],orgA);
+ const contextRows=(await protectionSql("SELECT request_id,context_json FROM gc_local_review_context"))[0].results;
+ assert.equal(contextRows.length,1);assert.equal(contextRows[0].request_id,expected.requestId);
+ assert.deepEqual(JSON.parse(contextRows[0].context_json),{scope:expected.scope,generation:expected.generation,
+  requestId:expected.requestId,sha256:expected.sha256,sizeBytes:expected.sizeBytes,challenge:receiptChallenge,
+  referenceRevision:"7",protectionRevision:0,fixturePolicy:"synthetic-foundation-v1"});
  const verify=async(token,identity=expected,key=signing.publicKey,now=new Date())=>{
   const {payload,protectedHeader}=await jwtVerify(token,key,{algorithms:["ES256"],typ:"storage-local-receipt+jwt",
    issuer:"trigenys-storage-local-fixture",audience:"storage-qualification-consumer",requiredClaims:["iat","exp"],maxTokenAge:300,currentDate:now});
@@ -177,7 +186,10 @@ try{
  await assert.rejects(verify(await forgeFixture(expected,"other-consumer")));pass("wrong-audience-rejected");
  const replayRows=(await protectionSql("SELECT token FROM gc_local_signed_receipt"))[0].results;
  assert.equal(replayRows.length,1);assert.equal(replayRows[0].token,positive.token);pass("persisted-token-replay-stable");
- assert.equal(signedChecks.length,14);
+ await assert.rejects(verify(positive.token,{...expected,referenceRevision:"6"}));pass("stale-consumer-revision-rejected");
+ await assert.rejects(verify(positive.token,{...expected,protectionRevision:1}));pass("stale-provider-revision-rejected");
+ await assert.rejects(verify(positive.token,{...expected,fixturePolicy:"production"}));pass("other-policy-rejected");
+ assert.equal(signedChecks.length,17);
  console.log(JSON.stringify({result:"PASS",probe:"private-document-signed-fixture-receipt",cases:signedChecks.length,checks:signedChecks,
   issuer:"local-fixture",independentVerifier:true,authenticatedProductionReceipt:false,productionApproved:false,quotaReleaseAuthorized:false}));
 

@@ -11,9 +11,13 @@ const pdf=new TextEncoder().encode("%PDF-1.7\nSynthetic removal canary only\n%%E
 const hash=async b=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",b)),x=>x.toString(16).padStart(2,"0")).join("");
 const uuid=()=>crypto.randomUUID();
 
-export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge){
+export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,reviewContext){
  // Caller is the generated local harness, not a production route.
  ensure(env.LOCAL_REMOVAL_FIXTURE==="isolated-synthetic-only","fixture disabled");
+ // Optional test-only handoff for the existing generated positive canary.
+ // No caller-selected object, production endpoint or new removal operation.
+ const bound=reviewContext!==undefined;
+ ensure(!bound||(typeof reviewContext==="function"&&env.LOCAL_REMOVAL_CONTEXT==="isolated-context-only"),"context fixture disabled");
  const school=uuid(),sha=await hash(pdf),checks=[];
  const check=(name,v)=>{ensure(v,name);checks.push(name);};
  const db=env.DB;
@@ -175,7 +179,42 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge){
  await recordPrivateProtection(db,protectionScope(held),{requestId:uuid(),approvalRef:uuid(),expectedRevision:0,change:{action:"hold",holdId:uuid()}});
  check("active-hold-blocks-fixture-intent",!await start(held));
  check("held-bytes-preserved",await present(held));
+ // Obtain a consumer review context for the already generated positive
+ // identity before the existing positive canary operation. Context binds
+ // provenance only: the provider cannot certify the consumer reference graph.
+ const contextChecks=[];
+ const contextCheck=(name,v)=>{ensure(v,name);contextChecks.push(name);};
+ const identity={scope:positive.s,generation:positive.generation,requestId:positive.request,sha256:sha,sizeBytes:pdf.byteLength,challenge};
+ let context;
+ if(bound){
+  const valid=(x,expected)=>x&&Object.keys(x).sort().join(",")==="challenge,fixturePolicy,generation,protectionRevision,referenceRevision,requestId,scope,sha256,sizeBytes"
+   &&JSON.stringify(x.scope)===JSON.stringify(expected.scope)&&x.generation===expected.generation&&x.requestId===expected.requestId
+   &&x.sha256===expected.sha256&&x.sizeBytes===expected.sizeBytes&&x.challenge===expected.challenge
+   &&typeof x.referenceRevision==="string"&&/^[1-9][0-9]{0,17}$/.test(x.referenceRevision)
+   &&Number.isSafeInteger(x.protectionRevision)&&x.protectionRevision===0&&x.fixturePolicy==="synthetic-foundation-v1";
+  // Give the callback a copy; it cannot change the canary's generated identity.
+  const proposal=await reviewContext(structuredClone(identity));
+  contextCheck("exact-generated-identity-and-review-context",valid(proposal,identity));
+  contextCheck("wrong-generation-rejected",!valid({...proposal,generation:"0".repeat(32)},identity));
+  contextCheck("wrong-request-rejected",!valid({...proposal,requestId:uuid()},identity));
+  contextCheck("wrong-challenge-rejected",!valid({...proposal,challenge:uuid()},identity));
+  contextCheck("wrong-provider-revision-rejected",!valid({...proposal,protectionRevision:1},identity));
+  contextCheck("non-fixture-policy-rejected",!valid({...proposal,fixturePolicy:"production"},identity));
+  const observed=await observePrivateProtection(db,protectionScope(positive));
+  contextCheck("actual-provider-protection-revision-matched",observed?.revision===proposal.protectionRevision&&observed.activeHolds===0);
+  context={...identity,referenceRevision:proposal.referenceRevision,protectionRevision:proposal.protectionRevision,fixturePolicy:proposal.fixturePolicy};
+  await sql(`CREATE TABLE gc_local_review_context(
+    request_id TEXT PRIMARY KEY, context_json TEXT NOT NULL,
+    FOREIGN KEY(request_id) REFERENCES gc_local_removal_fixture(request_id)) STRICT`);
+  for(const action of ["UPDATE","DELETE"])
+   await sql(`CREATE TRIGGER gc_local_review_context_keep_${action.toLowerCase()} BEFORE ${action} ON gc_local_review_context
+      BEGIN SELECT RAISE(ABORT,'retain fixture context'); END`);
+ }
  check("positive-intent-durable",await start(positive)&&(await status(positive)).state==="intent");
+ if(bound){
+  await sql("INSERT INTO gc_local_review_context VALUES(?,?)",positive.request,JSON.stringify(context));
+  contextCheck("context-persisted-before-existing-operation",(await get("SELECT context_json FROM gc_local_review_context WHERE request_id=?",positive.request))?.context_json===JSON.stringify(context));
+ }
  check("positive-bytes-present-before-removal",await present(positive));
  // Only exact keys of the freshly generated synthetic fixtures are used.
  await env.MEDIA_BUCKET.delete(positive.key);
@@ -196,9 +235,14 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge){
  const evidence=await get("SELECT * FROM gc_local_removal_fixture WHERE request_id=? AND generation=? AND state='receipted'",positive.request,positive.generation);
  ensure(evidence&&evidence.receipt_id===receipt.receipt_id&&!await present(positive),"positive receipt unavailable");
  const issuedAt=Math.floor(Date.now()/1000);
- const payload={schema:1,scope:JSON.parse(evidence.scope_json),generation:evidence.generation,
+ const payload={schema:bound?2:1,scope:JSON.parse(evidence.scope_json),generation:evidence.generation,
   requestId:evidence.request_id,receiptId:evidence.receipt_id,sha256:evidence.sha256,sizeBytes:evidence.size_bytes,
   outcome:"observed_local_absence",challenge,fixtureOnly:true,removalAuthorized:false,quotaReleaseAuthorized:false};
+ if(bound){
+  const persisted=JSON.parse((await get("SELECT context_json FROM gc_local_review_context WHERE request_id=?",positive.request)).context_json);
+  ensure(JSON.stringify(persisted)===JSON.stringify(context),"review context changed");
+  Object.assign(payload,{referenceRevision:persisted.referenceRevision,protectionRevision:persisted.protectionRevision,fixturePolicy:persisted.fixturePolicy});
+ }
  const signer=await importJWK(signerJwk,"ES256");
  const signed=await new SignJWT(payload).setProtectedHeader({alg:"ES256",typ:"storage-local-receipt+jwt"})
   .setIssuer("trigenys-storage-local-fixture").setAudience("storage-qualification-consumer")
@@ -219,5 +263,6 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge){
  return {result:"PASS",probe:"private-document-removal-local",cases:checks.length,checks,
   actualLocalR2:true,fixtureReceiptOnly:true,authenticatedReceipt:false,signedFixtureReceipt:true,concurrentHoldOrderingQualified:false,
   ordering:{cases:orderChecks.length,checks:orderChecks,concurrentClaimWon:won,concurrentHoldOutcome:holdOutcome,actualD1:true,allBytesPreserved:true,holdChangeCounts,providerInFlightOrderingQualified:false},
+  contextBinding:{enabled:bound,cases:contextChecks.length,checks:contextChecks,consumerReferenceGraphCertified:false},
   productionApproved:false,quotaReleaseAuthorized:false};
 }
