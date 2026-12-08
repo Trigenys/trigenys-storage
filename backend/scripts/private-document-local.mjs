@@ -43,12 +43,26 @@ async function port(){
  const n=s.address().port;await new Promise(res=>s.close(res));return n;
 }
 try{
+ // Generated test-only wrapper; production entrypoint stays unchanged.
+ const localEntry=path.join(tmp,"removal-fixture.mjs");
+ const fixtureToken=randomBytes(32).toString("hex");
+ await writeFile(localEntry,`import worker from ${JSON.stringify(path.join(backend,"src","worker.ts"))};
+ import {qualifyLocalRemoval} from ${JSON.stringify(path.join(backend,"scripts","private-document-removal-fixture.mjs"))};
+ let invoked=false;
+ export default {async fetch(request,env){
+  if(new URL(request.url).pathname!=="/__local-removal-fixture")return worker.fetch(request,env);
+  if(request.method!=="POST"||request.headers.get("x-fixture-token")!==${JSON.stringify(fixtureToken)}||invoked)return new Response(null,{status:404});
+  invoked=true;
+  try{return Response.json(await qualifyLocalRemoval(env,${JSON.stringify(orgA)},${JSON.stringify(secretA)}));}
+  catch(e){return Response.json({result:"FAIL",reason:e instanceof Error?e.message:"unknown"},{status:500});}
+ }};
+ `,{mode:0o600});
  await writeFile(config,JSON.stringify({
-  name:"storage-local-canary",main:path.join(backend,"src","worker.ts"),
+  name:"storage-local-canary",main:localEntry,
   compatibility_date:"2026-10-01",workers_dev:false,
   d1_databases:[{binding:"DB",database_name:"storage-local-canary",database_id:"00000000-0000-4000-8000-000000000001",migrations_dir:path.join(backend,"migrations")}],
   r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"storage-local-canary"}],
-  vars:{BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(bundleSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}},"fixture-c":{backupRepositories:{daily:grant(backupSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_GC_ADMISSION_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
+  vars:{LOCAL_REMOVAL_FIXTURE:"isolated-synthetic-only",BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(bundleSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}},"fixture-c":{backupRepositories:{daily:grant(backupSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_GC_ADMISSION_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
    ["storage-canary:"+orgA]:{secret:secretA,maxBytes:8388608},
    ["storage-canary:"+orgB]:{secret:secretB,maxBytes:8388608}
   })},triggers:{crons:[]}
@@ -106,6 +120,14 @@ try{
  assert.equal(protection[0].results[0].events,1);
  assert.equal(protection[0].results[0].protectedRevoked,1);
  console.log(JSON.stringify({result:"PASS",probe:"private-document-protection-local",events:1,protectedRevoked:1,productionApproved:false}));
+ const removal=await fetch(origin+"/__local-removal-fixture",{method:"POST",headers:{"x-fixture-token":fixtureToken},signal:AbortSignal.timeout(30000)});
+ const removalReport=await removal.json();
+ assert.equal(removal.status,200,JSON.stringify(removalReport));
+ assert.equal(removalReport.result,"PASS");
+ assert.equal(removalReport.cases,12);
+ assert.equal(removalReport.authenticatedReceipt,false);
+ assert.equal(removalReport.productionApproved,false);
+ console.log(JSON.stringify(removalReport));
  // Real Restic client against the same isolated workerd/R2/D1 runtime.
  const repo=origin+"/v1/backup-repositories/fixture-c/daily/";
  const env={...cleanEnv,RESTIC_REPOSITORY:"rest:"+repo,RESTIC_REST_USERNAME:"fixture-c",RESTIC_REST_PASSWORD:backupSecret,RESTIC_PASSWORD:randomBytes(32).toString("hex"),RESTIC_CACHE_DIR:path.join(tmp,"restic-cache")};
