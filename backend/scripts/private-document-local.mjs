@@ -84,6 +84,28 @@ try{
  assert.equal(row.unresolved,0,"unexpected unresolved local canary writes");
  assert.equal(row.unmatched,0,"local write generation missing or mismatched");
  console.log(JSON.stringify({result:"PASS",probe:"private-document-write-admission-local",attempts:row.attempts,unresolved:row.unresolved,unmatched:row.unmatched,productionApproved:false}));
+ // Exercise the new SQL protection journal on a generated, revoked local
+ // document from the existing HTTP canary. No public protection endpoint.
+ async function protectionSql(command){
+  return new Promise((resolve,reject)=>{
+   const child=spawn(wrangler,["d1","execute","DB","--local","--config",config,"--persist-to",persist,"--json","--command",command],{cwd:backend,env:cleanEnv,stdio:["ignore","pipe","ignore"]});
+   let stdout="";const timer=setTimeout(()=>{child.kill();reject(Error("local protection probe timed out"));},30000);
+   child.stdout.on("data",b=>{stdout+=b.toString();});
+   child.once("error",e=>{clearTimeout(timer);reject(e);});
+   child.once("exit",code=>{clearTimeout(timer);try{assert.equal(code,0);resolve(JSON.parse(stdout));}catch(e){reject(e);}});
+  });
+ }
+ // All IDs originate from the disposable harness, never from a caller.
+ const requestId=randomUUID(),holdId=randomUUID(),approvalRef=randomUUID();
+ await protectionSql(`INSERT INTO private_document_protection_event
+  (app,organization_id,establishment_id,document_id,generation,revision,request_id,action,hold_id,approval_ref)
+  SELECT g.app,g.organization_id,g.establishment_id,g.document_id,g.generation,1,'${requestId}','hold','${holdId}','${approvalRef}'
+  FROM private_document_generation g JOIN private_document d ON (g.app,g.organization_id,g.establishment_id,g.document_id)=(d.app,d.organization_id,d.establishment_id,d.id)
+  WHERE g.app='storage-canary' AND g.organization_id='${orgA}' AND d.state='revoked' LIMIT 1`);
+ const protection=await protectionSql("SELECT count(*) AS events, sum(CASE WHEN p.action='hold' AND d.state='revoked' THEN 1 ELSE 0 END) AS protectedRevoked FROM private_document_protection_event p JOIN private_document d ON (p.app,p.organization_id,p.establishment_id,p.document_id)=(d.app,d.organization_id,d.establishment_id,d.id)");
+ assert.equal(protection[0].results[0].events,1);
+ assert.equal(protection[0].results[0].protectedRevoked,1);
+ console.log(JSON.stringify({result:"PASS",probe:"private-document-protection-local",events:1,protectedRevoked:1,productionApproved:false}));
  // Real Restic client against the same isolated workerd/R2/D1 runtime.
  const repo=origin+"/v1/backup-repositories/fixture-c/daily/";
  const env={...cleanEnv,RESTIC_REPOSITORY:"rest:"+repo,RESTIC_REST_USERNAME:"fixture-c",RESTIC_REST_PASSWORD:backupSecret,RESTIC_PASSWORD:randomBytes(32).toString("hex"),RESTIC_CACHE_DIR:path.join(tmp,"restic-cache")};
