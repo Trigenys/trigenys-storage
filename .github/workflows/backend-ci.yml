@@ -39,6 +39,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check local canary JavaScript syntax
+        run: |
+          node --check backend/scripts/private-document-local.mjs
+          node --check backend/scripts/private-document-removal-fixture.mjs
       - name: Validate shared TypeScript library
         run: npm install --ignore-scripts --no-audit --no-fund && npm run check
       - name: Validate Worker

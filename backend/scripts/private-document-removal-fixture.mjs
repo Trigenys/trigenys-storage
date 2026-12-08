@@ -2,6 +2,7 @@
 // No external identifiers, arbitrary object keys, credentials or deletion endpoint.
 // Dedicated disposable local D1/R2 namespace; generated PDF bytes exclusively.
 import worker from "../src/worker.ts";
+import {importJWK,SignJWT} from "jose";
 import {observePrivateProtection,recordPrivateProtection} from "../src/privateDocumentProtection.ts";
 
 const ensure=(v,why)=>{if(!v)throw Error(why);};
@@ -10,7 +11,7 @@ const pdf=new TextEncoder().encode("%PDF-1.7\nSynthetic removal canary only\n%%E
 const hash=async b=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",b)),x=>x.toString(16).padStart(2,"0")).join("");
 const uuid=()=>crypto.randomUUID();
 
-export async function qualifyLocalRemoval(env,org,secret){
+export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge){
  // Caller is the generated local harness, not a production route.
  ensure(env.LOCAL_REMOVAL_FIXTURE==="isolated-synthetic-only","fixture disabled");
  const school=uuid(),sha=await hash(pdf),checks=[];
@@ -190,8 +191,33 @@ export async function qualifyLocalRemoval(env,org,secret){
  check("held-object-still-present",await present(held));
  check("revoked-read-still-denied",(await positive.call("","GET")).status===404);
  check("revoked-reupload-still-denied",(await positive.call("","PUT",pdf)).status===409);
+ // Sign only the exact persisted, positive fixture receipt after fresh R2
+ // absence. The generated ephemeral signing key is never a production key.
+ const evidence=await get("SELECT * FROM gc_local_removal_fixture WHERE request_id=? AND generation=? AND state='receipted'",positive.request,positive.generation);
+ ensure(evidence&&evidence.receipt_id===receipt.receipt_id&&!await present(positive),"positive receipt unavailable");
+ const issuedAt=Math.floor(Date.now()/1000);
+ const payload={schema:1,scope:JSON.parse(evidence.scope_json),generation:evidence.generation,
+  requestId:evidence.request_id,receiptId:evidence.receipt_id,sha256:evidence.sha256,sizeBytes:evidence.size_bytes,
+  outcome:"observed_local_absence",challenge,fixtureOnly:true,removalAuthorized:false,quotaReleaseAuthorized:false};
+ const signer=await importJWK(signerJwk,"ES256");
+ const signed=await new SignJWT(payload).setProtectedHeader({alg:"ES256",typ:"storage-local-receipt+jwt"})
+  .setIssuer("trigenys-storage-local-fixture").setAudience("storage-qualification-consumer")
+  .setIssuedAt(issuedAt).setExpirationTime(issuedAt+300).sign(signer);
+ await sql(`CREATE TABLE gc_local_signed_receipt(
+  receipt_id TEXT PRIMARY KEY, token TEXT NOT NULL, FOREIGN KEY(receipt_id) REFERENCES gc_local_removal_fixture(receipt_id)
+ ) STRICT`);
+ await sql(`CREATE TRIGGER gc_local_signed_receipt_guard BEFORE INSERT ON gc_local_signed_receipt
+ WHEN NOT EXISTS(SELECT 1 FROM gc_local_removal_fixture WHERE receipt_id=NEW.receipt_id AND state='receipted')
+ OR EXISTS(SELECT 1 FROM gc_local_signed_receipt WHERE receipt_id=NEW.receipt_id)
+ BEGIN SELECT RAISE(ABORT,'invalid fixture receipt'); END`);
+ for(const action of ["UPDATE","DELETE"])
+  await sql(`CREATE TRIGGER gc_local_signed_receipt_keep_${action.toLowerCase()} BEFORE ${action} ON gc_local_signed_receipt
+   BEGIN SELECT RAISE(ABORT,'retain signed receipt'); END`);
+ await sql("INSERT INTO gc_local_signed_receipt VALUES(?,?)",evidence.receipt_id,signed);
+ ensure((await get("SELECT token FROM gc_local_signed_receipt WHERE receipt_id=?",evidence.receipt_id))?.token===signed,"signed receipt not durable");
+ ensure((await get("SELECT count(*) AS n FROM gc_local_signed_receipt")).n===1,"unexpected signed receipts");
  return {result:"PASS",probe:"private-document-removal-local",cases:checks.length,checks,
-  actualLocalR2:true,fixtureReceiptOnly:true,authenticatedReceipt:false,concurrentHoldOrderingQualified:false,
+  actualLocalR2:true,fixtureReceiptOnly:true,authenticatedReceipt:false,signedFixtureReceipt:true,concurrentHoldOrderingQualified:false,
   ordering:{cases:orderChecks.length,checks:orderChecks,concurrentClaimWon:won,concurrentHoldOutcome:holdOutcome,actualD1:true,allBytesPreserved:true,holdChangeCounts,providerInFlightOrderingQualified:false},
   productionApproved:false,quotaReleaseAuthorized:false};
 }
