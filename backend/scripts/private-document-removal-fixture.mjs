@@ -117,7 +117,7 @@ export async function qualifyLocalRemoval(env,org,secret){
    await sql(`CREATE TRIGGER ${table}_keep_${action.toLowerCase()} BEFORE ${action} ON ${table}
     BEGIN SELECT RAISE(ABORT,'retain ordering evidence'); END`);
  }
- const orderChecks=[];
+ const orderChecks=[],holdChangeCounts=[];
  const ordered=(name,v)=>{ensure(v,name);orderChecks.push(name);};
  async function claim(x){
   const res=await sql(`INSERT INTO gc_local_order_claim(generation,request_id)
@@ -133,14 +133,24 @@ export async function qualifyLocalRemoval(env,org,secret){
   return res.meta.changes===1;
  }
  async function requestHold(x){
-  const requestId=uuid();
+  const requestId=uuid(),holdId=uuid(),approvalRef=uuid();
   const res=await sql(`INSERT INTO gc_local_order_hold
    SELECT ?,g.generation,?,?,CASE WHEN EXISTS(SELECT 1 FROM gc_local_order_claim WHERE generation=g.generation)
     THEN 'pending_review' ELSE 'applied' END
-   FROM private_document_generation g WHERE g.generation=?`,requestId,uuid(),uuid(),x.generation);
-  ensure(res.meta?.changes===1,"unconfirmed hold request");
-  const row=await get("SELECT outcome FROM gc_local_order_hold WHERE request_id=? AND generation=?",requestId,x.generation);
-  return row?.outcome;
+   FROM private_document_generation g WHERE g.generation=?`,requestId,holdId,approvalRef,x.generation);
+  // D1 changes includes trigger side effects; never infer a business receipt
+  // from that count alone. Confirm the exact committed request and event.
+  const row=await get(`SELECT h.outcome,h.hold_id,h.approval_ref,
+   (SELECT count(*) FROM private_document_protection_event p WHERE p.generation=h.generation
+    AND p.request_id=h.request_id AND p.hold_id=h.hold_id AND p.approval_ref=h.approval_ref AND p.action='hold') AS matching_events
+   FROM gc_local_order_hold h WHERE h.request_id=? AND h.generation=?`,requestId,x.generation);
+  ensure(row&&row.hold_id===holdId&&row.approval_ref===approvalRef&&
+   (row.outcome==="applied"||row.outcome==="pending_review"),"unconfirmed exact hold request");
+  const applied=row.outcome==="applied";
+  ensure(row.matching_events===(applied?1:0),"hold event mismatch");
+  ensure(res.meta?.changes===(applied?2:1),"unexpected D1 trigger change count: "+String(res.meta?.changes));
+  holdChangeCounts.push({outcome:row.outcome,changes:res.meta.changes,matchingEvents:row.matching_events});
+  return row.outcome;
  }
  const holdFirst=await seed(),claimFirst=await seed(),racing=await seed();
  ordered("hold-first-committed",await requestHold(holdFirst)==="applied");
@@ -182,6 +192,6 @@ export async function qualifyLocalRemoval(env,org,secret){
  check("revoked-reupload-still-denied",(await positive.call("","PUT",pdf)).status===409);
  return {result:"PASS",probe:"private-document-removal-local",cases:checks.length,checks,
   actualLocalR2:true,fixtureReceiptOnly:true,authenticatedReceipt:false,concurrentHoldOrderingQualified:false,
-  ordering:{cases:orderChecks.length,checks:orderChecks,concurrentClaimWon:won,concurrentHoldOutcome:holdOutcome,actualD1:true,allBytesPreserved:true,providerInFlightOrderingQualified:false},
+  ordering:{cases:orderChecks.length,checks:orderChecks,concurrentClaimWon:won,concurrentHoldOutcome:holdOutcome,actualD1:true,allBytesPreserved:true,holdChangeCounts,providerInFlightOrderingQualified:false},
   productionApproved:false,quotaReleaseAuthorized:false};
 }
