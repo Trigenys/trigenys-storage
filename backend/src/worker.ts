@@ -22,6 +22,8 @@ export interface Env {
   /** Independent backup grants; never overwrite the existing media tenant secret map. */
   BACKUP_REPOSITORIES_JSON?: string;
   PRIVATE_DOCUMENTS_ENABLED?: string;
+  /** Candidate opt-in; migration and all-writer cutover require separate review. */
+  PRIVATE_DOCUMENT_GC_ADMISSION_ENABLED?: string;
   PRIVATE_DOCUMENT_SCOPES_JSON?: string;
   /** Non-secret tenant map, versioned in the Worker config: end-user (Firebase) tenants only. */
   END_USER_TENANTS_JSON?: string;

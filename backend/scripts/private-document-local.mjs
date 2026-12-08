@@ -48,7 +48,7 @@ try{
   compatibility_date:"2026-10-01",workers_dev:false,
   d1_databases:[{binding:"DB",database_name:"storage-local-canary",database_id:"00000000-0000-4000-8000-000000000001",migrations_dir:path.join(backend,"migrations")}],
   r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"storage-local-canary"}],
-  vars:{BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(bundleSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}},"fixture-c":{backupRepositories:{daily:grant(backupSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
+  vars:{BACKUP_REPOSITORIES_ENABLED:"true",BACKUP_REPOSITORIES_JSON:JSON.stringify({ "fixture-a":{backupRepositories:{daily:grant(bundleSecret)}},"fixture-b":{backupRepositories:{daily:grant(otherSecret)}},"fixture-c":{backupRepositories:{daily:grant(backupSecret)}} }),PRIVATE_DOCUMENTS_ENABLED:"true",PRIVATE_DOCUMENT_GC_ADMISSION_ENABLED:"true",PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({
    ["storage-canary:"+orgA]:{secret:secretA,maxBytes:8388608},
    ["storage-canary:"+orgB]:{secret:secretB,maxBytes:8388608}
   })},triggers:{crons:[]}
@@ -69,6 +69,20 @@ try{
   ...cleanEnv,STORAGE_CANARY_MODE:"local-runtime",STORAGE_CANARY_CONFIRM:"isolated-synthetic-only",STORAGE_CANARY_ORIGIN:origin,
   STORAGE_CANARY_ORG_A:orgA,STORAGE_CANARY_ORG_B:orgB,STORAGE_CANARY_SECRET_A:secretA,STORAGE_CANARY_SECRET_B:secretB
  },120000,"inherit");
+ // Verify the actual D1 journal after the existing HTTP canary. Only local
+ // disposable data and count aggregates; no secrets or object keys emitted.
+ const observation=await new Promise((resolve,reject)=>{
+  const child=spawn(wrangler,["d1","execute","DB","--local","--config",config,"--persist-to",persist,"--json","--command",
+    "SELECT count(*) AS attempts, sum(CASE WHEN state='in_flight' THEN 1 ELSE 0 END) AS unresolved FROM private_document_write_attempt"],{cwd:backend,env:cleanEnv,stdio:["ignore","pipe","ignore"]});
+  let stdout="";const timer=setTimeout(()=>{child.kill();reject(Error("local admission observation timed out"));},30000);
+  child.stdout.on("data",b=>{stdout+=b.toString();});
+  child.once("error",e=>{clearTimeout(timer);reject(e);});
+  child.once("exit",code=>{clearTimeout(timer);try{assert.equal(code,0);resolve(JSON.parse(stdout));}catch(e){reject(e);}});
+ });
+ const row=observation[0].results[0];
+ assert.ok(Number.isInteger(row.attempts)&&row.attempts>=2,"missing D1 write journal");
+ assert.equal(row.unresolved,0,"unexpected unresolved local canary writes");
+ console.log(JSON.stringify({result:"PASS",probe:"private-document-write-admission-local",attempts:row.attempts,unresolved:row.unresolved,productionApproved:false}));
  // Real Restic client against the same isolated workerd/R2/D1 runtime.
  const repo=origin+"/v1/backup-repositories/fixture-c/daily/";
  const env={...cleanEnv,RESTIC_REPOSITORY:"rest:"+repo,RESTIC_REST_USERNAME:"fixture-c",RESTIC_REST_PASSWORD:backupSecret,RESTIC_PASSWORD:randomBytes(32).toString("hex"),RESTIC_CACHE_DIR:path.join(tmp,"restic-cache")};

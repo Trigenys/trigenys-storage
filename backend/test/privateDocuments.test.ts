@@ -12,9 +12,12 @@ async function sha(b:Uint8Array){return Array.from(new Uint8Array(await crypto.s
 function setup(){
  const db=new DatabaseSync(":memory:");
  db.exec(readFileSync(new URL("../migrations/0005_private_document.sql",import.meta.url),"utf8"));
+ db.exec(readFileSync(new URL("../migrations/0008_private_document_write_admission.sql",import.meta.url),"utf8"));
  const objects=new Map<string,ArrayBuffer>();let failOnce=false,puts=0;
+ let beforePut:(()=>Promise<void>)|undefined;
  const env:Env={
   PRIVATE_DOCUMENTS_ENABLED:"true",
+  PRIVATE_DOCUMENT_GC_ADMISSION_ENABLED:"true",
   PRIVATE_DOCUMENT_SCOPES_JSON:JSON.stringify({["alpha:"+org]:{secret,maxBytes:256},["alpha:"+other]:{secret:beta,maxBytes:256}}),
   DB:{prepare(sql){
    let args:string[]=[];
@@ -26,6 +29,7 @@ function setup(){
   MEDIA_BUCKET:{
    async put(key,bytes,options){
     assert.equal(options?.onlyIf?.etagDoesNotMatch,"*");
+    if(beforePut)await beforePut();
     if(objects.has(key))return null;
     objects.set(key,bytes.slice(0));puts++;
     if(failOnce){failOnce=false;throw Error("lost acknowledgement");}
@@ -38,7 +42,7 @@ function setup(){
  const path=(organization=org,id=doc,establishment=school,app="alpha")=>"https://storage.test/v1/private-documents/"+app+"/"+organization+"/"+establishment+"/"+id;
  const call=(url=path(),method="GET",headers:Record<string,string>={},body?:Uint8Array)=>worker.fetch(new Request(url,{method,headers:{"x-document-secret":secret,...headers},body:body as Uint8Array<ArrayBuffer>|undefined}),env);
  const put=async(b=pdf(),url=path(),headers:Record<string,string>={})=>call(url,"PUT",{"content-type":"application/pdf","x-content-sha256":await sha(b),...headers},b);
- return {env,objects,path,call,put,fail:()=>{failOnce=true;},puts:()=>puts,close:()=>db.close()};
+ return {env,objects,path,call,put,fail:()=>{failOnce=true;},puts:()=>puts, pause:(f:()=>Promise<void>)=>{beforePut=f;}, attempts:()=>db.prepare("SELECT state,count(*) AS n FROM private_document_write_attempt GROUP BY state ORDER BY state").all(),close:()=>db.close()};
 }
 test("private generated PDFs are opt-in, scoped, immutable and never publicly cached",async()=>{
  const s=setup();try{
@@ -91,5 +95,49 @@ test("parallel retries converge, missing or tampered stored bytes fail closed",a
   const k=[...s.objects.keys()][0];const b=s.objects.get(k)!;new Uint8Array(b)[10]^=1;
   assert.equal((await s.call()).status,503);
   s.objects.delete(k);assert.equal((await s.call()).status,503);
+ }finally{s.close();}
+});
+
+test("write admitted before revoke remains observable until the actual R2 call returns",async()=>{
+ const s=setup();try{
+  let entered!:()=>void,release!:()=>void;
+  const atPut=new Promise<void>(r=>{entered=r;});
+  const barrier=new Promise<void>(r=>{release=r;});
+  s.pause(async()=>{entered();await barrier;});
+  const pending=s.put();
+  try{
+   await atPut;
+   assert.deepEqual(s.attempts().map(x=>[x.state,x.n]),[["in_flight",1]]);
+   assert.equal((await s.call(s.path()+"/revoke","POST")).status,200);
+   assert.equal((await s.put()).status,409);
+   assert.deepEqual(s.attempts().map(x=>[x.state,x.n]),[["in_flight",1]]);
+   assert.equal(s.objects.size,0);
+  }finally{release();}
+  assert.equal((await pending).status,409);
+  assert.deepEqual(s.attempts().map(x=>[x.state,x.n]),[["settled",1]]);
+  assert.equal(s.objects.size,1);
+  assert.equal((await s.call()).status,404);
+ }finally{s.close();}
+});
+test("lost R2 acknowledgement keeps an unresolved write even after identical retry",async()=>{
+ const s=setup();try{
+  s.fail();
+  assert.equal((await s.put()).status,503);
+  assert.deepEqual(s.attempts().map(x=>[x.state,x.n]),[["in_flight",1]]);
+  assert.equal((await s.put()).status,200);
+  assert.equal(s.puts(),1);
+  assert.deepEqual(s.attempts().map(x=>[x.state,x.n]),[["in_flight",1],["settled",1]]);
+  assert.equal((await s.call(s.path()+"/revoke","POST")).status,200);
+  assert.equal((await s.put()).status,409);
+  assert.deepEqual(s.attempts().map(x=>[x.state,x.n]),[["in_flight",1],["settled",1]]);
+ }finally{s.close();}
+});
+test("legacy V1 opt-out preserves existing contract without implying tracked writes",async()=>{
+ const s=setup();try{
+  delete s.env.PRIVATE_DOCUMENT_GC_ADMISSION_ENABLED;
+  assert.equal((await s.put()).status,200);
+  assert.equal((await s.call(s.path()+"/revoke","POST")).status,200);
+  assert.deepEqual(s.attempts(),[]);
+  assert.equal(s.objects.size,1);
  }finally{s.close();}
 });
