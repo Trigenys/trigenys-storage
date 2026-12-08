@@ -1,6 +1,7 @@
 // Runs the exact Worker under Wrangler/workerd with disposable local D1/R2.
 // No cloud credentials, remote bindings, deploy, production config or real data.
 import assert from "node:assert/strict";
+import {generateKeyPair,exportJWK,jwtVerify,SignJWT} from "jose";
 import {spawn} from "node:child_process";
 import {randomUUID,randomBytes,createHash} from "node:crypto";
 import {mkdtemp,writeFile,rm} from "node:fs/promises";
@@ -46,6 +47,8 @@ try{
  // Generated test-only wrapper; production entrypoint stays unchanged.
  const localEntry=path.join(tmp,"removal-fixture.mjs");
  const fixtureToken=randomBytes(32).toString("hex");
+ const signing=await generateKeyPair("ES256",{extractable:true});
+ const fixtureSigningJwk=await exportJWK(signing.privateKey), receiptChallenge=randomUUID();
  await writeFile(localEntry,`import worker from ${JSON.stringify(path.join(backend,"src","worker.ts"))};
  import {qualifyLocalRemoval} from ${JSON.stringify(path.join(backend,"scripts","private-document-removal-fixture.mjs"))};
  let invoked=false;
@@ -53,7 +56,7 @@ try{
   if(new URL(request.url).pathname!=="/__local-removal-fixture")return worker.fetch(request,env);
   if(request.method!=="POST"||request.headers.get("x-fixture-token")!==${JSON.stringify(fixtureToken)}||invoked)return new Response(null,{status:404});
   invoked=true;
-  try{return Response.json(await qualifyLocalRemoval(env,${JSON.stringify(orgA)},${JSON.stringify(secretA)}));}
+  try{return Response.json(await qualifyLocalRemoval(env,${JSON.stringify(orgA)},${JSON.stringify(secretA)},${JSON.stringify(fixtureSigningJwk)},${JSON.stringify(receiptChallenge)}));}
   catch(e){return Response.json({result:"FAIL",reason:e instanceof Error?e.message:"unknown"},{status:500});}
  }};
  `,{mode:0o600});
@@ -131,6 +134,53 @@ try{
  assert.equal(removalReport.authenticatedReceipt,false);
  assert.equal(removalReport.productionApproved,false);
  console.log(JSON.stringify(removalReport));
+ // Independent consumer verification using the runner-held public key and
+ // exact D1 journal row, not a key or expected identity supplied by the token.
+ assert.equal(removalReport.signedFixtureReceipt,true);
+ const evidenceRows=(await protectionSql("SELECT r.*,s.token FROM gc_local_removal_fixture r LEFT JOIN gc_local_signed_receipt s ON r.receipt_id=s.receipt_id ORDER BY r.state"))[0].results;
+ assert.equal(evidenceRows.length,2);
+ const positive=evidenceRows.find(x=>x.state==="receipted"),uncertain=evidenceRows.find(x=>x.state==="uncertain");
+ assert.ok(positive?.token);assert.equal(uncertain?.token,null);assert.equal(uncertain?.receipt_id,null);
+ const expected={schema:1,scope:JSON.parse(positive.scope_json),generation:positive.generation,requestId:positive.request_id,
+  receiptId:positive.receipt_id,sha256:positive.sha256,sizeBytes:positive.size_bytes,outcome:"observed_local_absence",
+  challenge:receiptChallenge,fixtureOnly:true,removalAuthorized:false,quotaReleaseAuthorized:false};
+ assert.equal(expected.scope[0],"storage-canary");assert.equal(expected.scope[1],orgA);
+ const verify=async(token,identity=expected,key=signing.publicKey,now=new Date())=>{
+  const {payload,protectedHeader}=await jwtVerify(token,key,{algorithms:["ES256"],typ:"storage-local-receipt+jwt",
+   issuer:"trigenys-storage-local-fixture",audience:"storage-qualification-consumer",requiredClaims:["iat","exp"],maxTokenAge:300,currentDate:now});
+  assert.deepEqual(protectedHeader,{alg:"ES256",typ:"storage-local-receipt+jwt"});
+  const {iss,aud,iat,exp,...claims}=payload;
+  assert.ok(Number.isInteger(iat)&&Number.isInteger(exp)&&exp-iat===300);
+  assert.deepEqual(claims,identity);
+  return claims;
+ };
+ const signedChecks=[];
+ const pass=(name)=>signedChecks.push(name);
+ await verify(positive.token);pass("trusted-key-exact-journal");
+ await verify(positive.token);pass("idempotent-verification");
+ assert.equal(uncertain.token,null);pass("uncertain-absence-unsigned");
+ const wrong=await generateKeyPair("ES256");
+ await assert.rejects(verify(positive.token,expected,wrong.publicKey));pass("wrong-key-rejected");
+ const parts=positive.token.split(".");
+ const changed=Buffer.from(JSON.stringify({...expected,receiptId:randomUUID()})).toString("base64url");
+ await assert.rejects(verify([parts[0],changed,parts[2]].join(".")));pass("tampered-payload-rejected");
+ await assert.rejects(verify(positive.token,{...expected,scope:[expected.scope[0],orgB,...expected.scope.slice(2)]}));pass("foreign-organization-rejected");
+ await assert.rejects(verify(positive.token,{...expected,generation:"0".repeat(32)}));pass("wrong-generation-rejected");
+ await assert.rejects(verify(positive.token,{...expected,requestId:randomUUID()}));pass("wrong-request-rejected");
+ await assert.rejects(verify(positive.token,{...expected,challenge:randomUUID()}));pass("wrong-challenge-rejected");
+ await assert.rejects(verify(positive.token,expected,signing.publicKey,new Date(Date.now()+600000)));pass("expired-proof-rejected");
+ const forgeFixture=async(claims,audience="storage-qualification-consumer")=>new SignJWT(claims)
+  .setProtectedHeader({alg:"ES256",typ:"storage-local-receipt+jwt"}).setIssuer("trigenys-storage-local-fixture")
+  .setAudience(audience).setIssuedAt().setExpirationTime("5m").sign(signing.privateKey);
+ await assert.rejects(verify(await forgeFixture({...expected,outcome:"uncertain_absence"})));pass("signed-uncertain-outcome-rejected");
+ await assert.rejects(verify(await forgeFixture({...expected,quotaReleaseAuthorized:true})));pass("signed-quota-authority-rejected");
+ await assert.rejects(verify(await forgeFixture(expected,"other-consumer")));pass("wrong-audience-rejected");
+ const replayRows=(await protectionSql("SELECT token FROM gc_local_signed_receipt"))[0].results;
+ assert.equal(replayRows.length,1);assert.equal(replayRows[0].token,positive.token);pass("persisted-token-replay-stable");
+ assert.equal(signedChecks.length,14);
+ console.log(JSON.stringify({result:"PASS",probe:"private-document-signed-fixture-receipt",cases:signedChecks.length,checks:signedChecks,
+  issuer:"local-fixture",independentVerifier:true,authenticatedProductionReceipt:false,productionApproved:false,quotaReleaseAuthorized:false}));
+
  // Real Restic client against the same isolated workerd/R2/D1 runtime.
  const repo=origin+"/v1/backup-repositories/fixture-c/daily/";
  const env={...cleanEnv,RESTIC_REPOSITORY:"rest:"+repo,RESTIC_REST_USERNAME:"fixture-c",RESTIC_REST_PASSWORD:backupSecret,RESTIC_PASSWORD:randomBytes(32).toString("hex"),RESTIC_CACHE_DIR:path.join(tmp,"restic-cache")};
