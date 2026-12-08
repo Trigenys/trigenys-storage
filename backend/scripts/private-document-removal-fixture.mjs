@@ -141,7 +141,7 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
  if(orderBound){
   await sql(`CREATE TABLE gc_local_order_context(
    request_id TEXT PRIMARY KEY, generation TEXT NOT NULL UNIQUE,
-   stage TEXT NOT NULL CHECK(stage IN ('reserved','admitted')),
+   stage TEXT NOT NULL CHECK(stage IN ('reserved','admitted','uncertain')),
    hold_request_id TEXT NOT NULL UNIQUE, context_json TEXT NOT NULL,
    FOREIGN KEY(generation) REFERENCES gc_local_order_claim(generation)
   ) STRICT`);
@@ -197,6 +197,10 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
    const admission=await get("SELECT request_id FROM gc_local_order_admission WHERE generation=?",x.generation);
    handoffCheck(stage+"-actual-admission-stage-matched",reservation?.request_id===x.request&&
      (stage==="reserved"?admission===null:admission?.request_id===x.request));
+   if(stage==="uncertain"){
+    const state=await status(x);
+    handoffCheck("uncertain-context-exact-unresolved-window",state?.state==="intent"&&state.receipt_id===null&&!await present(x));
+   }
    await sql("INSERT INTO gc_local_order_context VALUES(?,?,?,?,?)",x.request,x.generation,stage,requestId,JSON.stringify(proposal));
    handoffCheck(stage+"-context-persisted-before-hold",(await get("SELECT context_json FROM gc_local_order_context WHERE hold_request_id=?",requestId))?.context_json===JSON.stringify(proposal));
   }
@@ -303,7 +307,7 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
  check("ambiguous-intent-durable",await start(uncertain));
  await env.MEDIA_BUCKET.delete(uncertain.key);
  // Deliberately discard acknowledgement to model the crash/receipt gap.
- uncertaintyCheck("hold-during-unresolved-receipt-window-pending",await requestHold(uncertain)==="pending_review");
+ uncertaintyCheck("hold-during-unresolved-receipt-window-pending",await requestHold(uncertain,"uncertain")==="pending_review");
  uncertaintyCheck("pending-hold-not-represented-as-protected-bytes",(await observePrivateProtection(db,protectionScope(uncertain)))?.activeHolds===0&&!await present(uncertain));
  const missing=await finalize(uncertain,false);
  check("absence-without-ack-is-uncertain",missing.state==="uncertain"&&missing.receipt_id===null&&!await present(uncertain));
@@ -314,6 +318,13 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
    WHERE a.generation=? AND a.request_id=?`,uncertain.generation,uncertain.request);
  uncertaintyCheck("exact-pending-hold-and-uncertain-journal",unresolved?.admission===uncertain.request&&unresolved.outcome==="pending_review"&&unresolved.state==="uncertain"&&unresolved.receipt_id===null);
  uncertaintyCheck("uncertain-hold-blocks-readmission",!await admit(uncertain));
+ if(orderBound){
+  const witness=await get(`SELECT c.stage,h.outcome,r.state,r.receipt_id,c.context_json
+   FROM gc_local_order_context c JOIN gc_local_order_hold h ON (h.request_id,h.generation)=(c.hold_request_id,c.generation)
+   JOIN gc_local_removal_fixture r ON (r.request_id,r.generation)=(c.request_id,c.generation)
+   WHERE c.request_id=? AND c.generation=?`,uncertain.request,uncertain.generation);
+  handoffCheck("uncertain-exact-handoff-and-pending-outcome-durable",witness?.stage==="uncertain"&&witness.outcome==="pending_review"&&witness.state==="uncertain"&&witness.receipt_id===null&&JSON.parse(witness.context_json).legalHold===true);
+ }
  check("held-object-still-present",await present(held));
  check("revoked-read-still-denied",(await positive.call("","GET")).status===404);
  check("revoked-reupload-still-denied",(await positive.call("","PUT",pdf)).status===409);

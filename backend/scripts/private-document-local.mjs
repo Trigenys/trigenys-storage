@@ -130,7 +130,7 @@ try{
  assert.equal(removalReport.cases,12);
  assert.equal(removalReport.ordering.cases,18);
  assert.equal(removalReport.orderingContext.enabled,true);
- assert.equal(removalReport.orderingContext.cases,9);
+ assert.equal(removalReport.orderingContext.cases,15);
  assert.equal(removalReport.orderingContext.distributedOrderingQualified,false);
  assert.equal(removalReport.uncertaintyReview.cases,5);
  assert.equal(removalReport.uncertaintyReview.modeledLostAcknowledgement,true);
@@ -140,6 +140,14 @@ try{
  assert.equal(uncertainHoldRows[0].outcome,"pending_review");
  assert.equal(uncertainHoldRows[0].admission,uncertainHoldRows[0].request_id);
  assert.equal(uncertainHoldRows[0].receipt_id,null);
+ const uncertainContext=(await protectionSql("SELECT c.context_json,c.hold_request_id,h.outcome,r.request_id,r.state,r.receipt_id FROM gc_local_order_context c JOIN gc_local_order_hold h ON (h.request_id,h.generation)=(c.hold_request_id,c.generation) JOIN gc_local_removal_fixture r ON (r.request_id,r.generation)=(c.request_id,c.generation) WHERE c.stage='uncertain'"))[0].results;
+ assert.equal(uncertainContext.length,1);
+ const context=JSON.parse(uncertainContext[0].context_json);
+ assert.equal(context.requestId,uncertainHoldRows[0].request_id);
+ assert.equal(context.holdRequestId,uncertainContext[0].hold_request_id);
+ assert.equal(uncertainContext[0].outcome,"pending_review");
+ assert.equal(uncertainContext[0].state,"uncertain");
+ assert.equal(uncertainContext[0].receipt_id,null);
 
  for(const name of ["reservation-cancelled-before-admission","admission-first-hold-durable-pending","concurrent-order-consistent","no-removal-receipt-for-reservation-or-admission"])
   assert.ok(removalReport.ordering.checks.includes(name),name);
@@ -156,7 +164,8 @@ try{
  assert.equal(removalReport.contextBinding.cases,8);
  assert.equal(removalReport.contextBinding.consumerReferenceGraphCertified,false);
  const orderingRows=(await protectionSql("SELECT c.stage,c.context_json,c.hold_request_id,h.outcome,h.generation FROM gc_local_order_context c JOIN gc_local_order_hold h ON (h.request_id,h.generation)=(c.hold_request_id,c.generation) ORDER BY c.stage"))[0].results;
- assert.equal(orderingRows.length,2);
+ assert.equal(orderingRows.length,3);
+ assert.deepEqual(orderingRows.map(row=>row.stage).sort(),["admitted","reserved","uncertain"]);
  for(const row of orderingRows){
   const context=JSON.parse(row.context_json);
   assert.equal(context.holdRequestId,row.hold_request_id);
