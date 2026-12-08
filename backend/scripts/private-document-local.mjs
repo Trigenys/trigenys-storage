@@ -125,6 +125,9 @@ try{
  assert.equal(removal.status,200,JSON.stringify(removalReport));
  assert.equal(removalReport.result,"PASS");
  assert.equal(removalReport.cases,12);
+ assert.equal(removalReport.ordering.cases,12);
+ assert.equal(removalReport.ordering.allBytesPreserved,true);
+ assert.equal(removalReport.ordering.providerInFlightOrderingQualified,false);
  assert.equal(removalReport.authenticatedReceipt,false);
  assert.equal(removalReport.productionApproved,false);
  console.log(JSON.stringify(removalReport));
