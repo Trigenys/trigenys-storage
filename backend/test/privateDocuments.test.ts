@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import worker,{type Env} from "../src/worker.ts";
 
 const org="00000000-0000-4000-8000-000000000001",other="00000000-0000-4000-8000-000000000002";
@@ -9,10 +10,13 @@ const school="00000000-0000-4000-8000-000000000011",doc="00000000-0000-4000-8000
 const secret="fixture-document-secret-alpha-0123456789",beta="fixture-document-secret-beta-01234567890";
 const pdf=()=>new TextEncoder().encode("%PDF-1.7\nsynthetic fixture, not a real document\n%%EOF\n");
 async function sha(b:Uint8Array){return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",b as Uint8Array<ArrayBuffer>)),x=>x.toString(16).padStart(2,"0")).join("");}
-function setup(){
+function setup(legacy=false){
  const db=new DatabaseSync(":memory:");
  db.exec(readFileSync(new URL("../migrations/0005_private_document.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../migrations/0008_private_document_write_admission.sql",import.meta.url),"utf8"));
+ if(legacy)db.prepare("INSERT INTO private_document(app,organization_id,establishment_id,id,object_key,sha256,size_bytes,state) VALUES(?,?,?,?,?,?,?,'pending')")
+  .run("alpha",org,school,doc,"private-documents/v1/alpha/"+org+"/"+school+"/"+doc+".pdf",createHash("sha256").update(pdf()).digest("hex"),pdf().byteLength);
+ db.exec(readFileSync(new URL("../migrations/0009_private_document_generation.sql",import.meta.url),"utf8"));
  const objects=new Map<string,ArrayBuffer>();let failOnce=false,puts=0;
  let beforePut:(()=>Promise<void>)|undefined;
  const env:Env={
@@ -42,7 +46,7 @@ function setup(){
  const path=(organization=org,id=doc,establishment=school,app="alpha")=>"https://storage.test/v1/private-documents/"+app+"/"+organization+"/"+establishment+"/"+id;
  const call=(url=path(),method="GET",headers:Record<string,string>={},body?:Uint8Array)=>worker.fetch(new Request(url,{method,headers:{"x-document-secret":secret,...headers},body:body as Uint8Array<ArrayBuffer>|undefined}),env);
  const put=async(b=pdf(),url=path(),headers:Record<string,string>={})=>call(url,"PUT",{"content-type":"application/pdf","x-content-sha256":await sha(b),...headers},b);
- return {env,objects,path,call,put,fail:()=>{failOnce=true;},puts:()=>puts, pause:(f:()=>Promise<void>)=>{beforePut=f;}, attempts:()=>db.prepare("SELECT state,count(*) AS n FROM private_document_write_attempt GROUP BY state ORDER BY state").all(),close:()=>db.close()};
+ return {db,env,objects,path,call,put,fail:()=>{failOnce=true;},puts:()=>puts, pause:(f:()=>Promise<void>)=>{beforePut=f;}, attempts:()=>db.prepare("SELECT state,count(*) AS n FROM private_document_write_attempt GROUP BY state ORDER BY state").all(),close:()=>db.close()};
 }
 test("private generated PDFs are opt-in, scoped, immutable and never publicly cached",async()=>{
  const s=setup();try{
@@ -139,5 +143,47 @@ test("legacy V1 opt-out preserves existing contract without implying tracked wri
   assert.equal((await s.call(s.path()+"/revoke","POST")).status,200);
   assert.deepEqual(s.attempts(),[]);
   assert.equal(s.objects.size,1);
+ }finally{s.close();}
+});
+
+test("new generations are stable across retries and distinct across schools and organizations",async()=>{
+ const s=setup();try{
+  const sibling="00000000-0000-4000-8000-000000000012";
+  assert.equal((await s.put()).status,200);
+  const first=s.db.prepare("SELECT generation FROM private_document_generation WHERE organization_id=? AND establishment_id=?").get(org,school)?.generation;
+  assert.match(String(first),/^[a-f0-9]{32}$/);
+  assert.equal((await s.put()).status,200);
+  assert.equal((await s.put(pdf(),s.path(org,doc,sibling))).status,200);
+  assert.equal((await s.put(pdf(),s.path(other),{"x-document-secret":beta})).status,200);
+  const rows=s.db.prepare("SELECT generation FROM private_document_generation").all();
+  assert.equal(rows.length,3);assert.equal(new Set(rows.map(x=>x.generation)).size,3);
+  assert.equal(s.db.prepare("SELECT generation FROM private_document_generation WHERE organization_id=? AND establishment_id=?").get(org,school)?.generation,first);
+  assert.equal(s.db.prepare("SELECT count(*) AS n FROM private_document_write_attempt a JOIN private_document_generation g ON (a.app,a.organization_id,a.establishment_id,a.document_id,a.generation)=(g.app,g.organization_id,g.establishment_id,g.document_id,g.generation)").get()?.n,3);
+ }finally{s.close();}
+});
+test("registered generation and revoked metadata survive attempted identity mutation",async()=>{
+ const s=setup();try{
+  assert.equal((await s.put()).status,200);
+  assert.equal((await s.call(s.path()+"/revoke","POST")).status,200);
+  const original=s.db.prepare("SELECT * FROM private_document_generation").get();
+  assert.throws(()=>s.db.exec("UPDATE private_document_generation SET generation='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"));
+  assert.throws(()=>s.db.exec("DELETE FROM private_document_generation"));
+  assert.throws(()=>s.db.exec("UPDATE private_document SET sha256='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"));
+  assert.throws(()=>s.db.exec("UPDATE private_document SET state='pending',revoked_at=NULL"));
+  assert.throws(()=>s.db.exec("DELETE FROM private_document"));
+  assert.throws(()=>s.db.exec("UPDATE private_document_write_attempt SET generation=NULL"));
+  s.db.exec("INSERT OR REPLACE INTO private_document SELECT app,organization_id,establishment_id,id,object_key,sha256,size_bytes,'pending',created_at,NULL,NULL FROM private_document");
+  assert.equal(s.db.prepare("SELECT state FROM private_document").get()?.state,"revoked");
+  assert.deepEqual(s.db.prepare("SELECT * FROM private_document_generation").get(),original);
+  assert.equal((await s.put()).status,409);
+ }finally{s.close();}
+});
+test("pre-migration legacy document is not backfilled or mistaken for generation-qualified",async()=>{
+ const s=setup(true);try{
+  assert.equal((await s.put()).status,200);
+  assert.equal(s.db.prepare("SELECT count(*) AS n FROM private_document_generation").get()?.n,0);
+  assert.equal(s.db.prepare("SELECT generation FROM private_document_write_attempt").get()?.generation,null);
+  assert.equal((await s.call(s.path()+"/revoke","POST")).status,200);
+  assert.equal((await s.put()).status,409);
  }finally{s.close();}
 });
