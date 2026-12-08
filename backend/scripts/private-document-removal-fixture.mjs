@@ -11,13 +11,15 @@ const pdf=new TextEncoder().encode("%PDF-1.7\nSynthetic removal canary only\n%%E
 const hash=async b=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",b)),x=>x.toString(16).padStart(2,"0")).join("");
 const uuid=()=>crypto.randomUUID();
 
-export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,reviewContext){
+export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,reviewContext,orderingContext){
  // Caller is the generated local harness, not a production route.
  ensure(env.LOCAL_REMOVAL_FIXTURE==="isolated-synthetic-only","fixture disabled");
  // Optional test-only handoff for the existing generated positive canary.
  // No caller-selected object, production endpoint or new removal operation.
  const bound=reviewContext!==undefined;
  ensure(!bound||(typeof reviewContext==="function"&&env.LOCAL_REMOVAL_CONTEXT==="isolated-context-only"),"context fixture disabled");
+ const orderBound=orderingContext!==undefined;
+ ensure(!orderBound||(bound&&typeof orderingContext==="function"&&env.LOCAL_REMOVAL_CONTEXT==="isolated-context-only"),"ordering context fixture disabled");
  const school=uuid(),sha=await hash(pdf),checks=[];
  const check=(name,v)=>{ensure(v,name);checks.push(name);};
  const db=env.DB;
@@ -134,7 +136,19 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
    await sql(`CREATE TRIGGER ${table}_keep_${action.toLowerCase()} BEFORE ${action} ON ${table}
     BEGIN SELECT RAISE(ABORT,'retain ordering evidence'); END`);
  }
- const orderChecks=[],holdChangeCounts=[];
+ const orderChecks=[],holdChangeCounts=[],handoffChecks=[];
+ const handoffCheck=(name,v)=>{ensure(v,name);handoffChecks.push(name);};
+ if(orderBound){
+  await sql(`CREATE TABLE gc_local_order_context(
+   request_id TEXT PRIMARY KEY, generation TEXT NOT NULL UNIQUE,
+   stage TEXT NOT NULL CHECK(stage IN ('reserved','admitted')),
+   hold_request_id TEXT NOT NULL UNIQUE, context_json TEXT NOT NULL,
+   FOREIGN KEY(generation) REFERENCES gc_local_order_claim(generation)
+  ) STRICT`);
+  for(const action of ["UPDATE","DELETE"])
+   await sql(`CREATE TRIGGER gc_local_order_context_keep_${action.toLowerCase()} BEFORE ${action} ON gc_local_order_context
+    BEGIN SELECT RAISE(ABORT,'retain ordering context'); END`);
+ }
  const ordered=(name,v)=>{ensure(v,name);orderChecks.push(name);};
  async function claim(x){
   const res=await sql(`INSERT INTO gc_local_order_claim(generation,request_id)
@@ -165,8 +179,27 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
   ensure(res.meta?.changes===0||res.meta?.changes===1,"unconfirmed fixture admission");
   return res.meta.changes===1;
  }
- async function requestHold(x){
+ async function requestHold(x,stage){
   const requestId=uuid(),holdId=uuid(),approvalRef=uuid();
+  if(orderBound&&stage){
+   // The callback receives only a generated witness, never an arbitrary key.
+   // Bind the accepted consumer hold to the exact D1 request before applying
+   // it. This is a provenance handoff, not a distributed transaction.
+   const identity={stage,scope:x.s,generation:x.generation,requestId:x.request,
+    holdRequestId:requestId,sha256:sha,sizeBytes:pdf.byteLength,challenge};
+   const proposal=await orderingContext(structuredClone(identity));
+   const valid=p=>p&&Object.keys(p).sort().join(",")==="challenge,generation,holdRequestId,legalHold,referenceRevision,requestId,scope,sha256,sizeBytes,stage"
+    &&Object.entries(identity).every(([k,v])=>JSON.stringify(p[k])===JSON.stringify(v))
+    &&p.legalHold===true&&typeof p.referenceRevision==="string"&&/^[1-9][0-9]{0,17}$/.test(p.referenceRevision);
+   handoffCheck(stage+"-exact-consumer-hold-context",valid(proposal));
+   handoffCheck(stage+"-foreign-hold-context-rejected",!valid({...proposal,holdRequestId:uuid()}));
+   const reservation=await get("SELECT request_id FROM gc_local_order_claim WHERE generation=?",x.generation);
+   const admission=await get("SELECT request_id FROM gc_local_order_admission WHERE generation=?",x.generation);
+   handoffCheck(stage+"-actual-admission-stage-matched",reservation?.request_id===x.request&&
+     (stage==="reserved"?admission===null:admission?.request_id===x.request));
+   await sql("INSERT INTO gc_local_order_context VALUES(?,?,?,?,?)",x.request,x.generation,stage,requestId,JSON.stringify(proposal));
+   handoffCheck(stage+"-context-persisted-before-hold",(await get("SELECT context_json FROM gc_local_order_context WHERE hold_request_id=?",requestId))?.context_json===JSON.stringify(proposal));
+  }
   const res=await sql(`INSERT INTO gc_local_order_hold
    SELECT ?,g.generation,?,?,CASE WHEN EXISTS(SELECT 1 FROM gc_local_order_admission WHERE generation=g.generation)
     THEN 'pending_review' ELSE 'applied' END
@@ -190,12 +223,12 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
  ordered("hold-first-blocks-claim",!await claim(holdFirst));
  ordered("hold-first-real-protection",(await observePrivateProtection(db,protectionScope(holdFirst)))?.activeHolds===1);
  ordered("claim-first-reservation-committed",await claim(claimFirst));
- ordered("reservation-first-hold-applied",await requestHold(claimFirst)==="applied");
+ ordered("reservation-first-hold-applied",await requestHold(claimFirst,"reserved")==="applied");
  ordered("reservation-cancelled-before-admission",!await admit(claimFirst));
  ordered("cancelled-reservation-real-protection",(await observePrivateProtection(db,protectionScope(claimFirst)))?.activeHolds===1);
  ordered("admission-first-reservation-committed",await claim(admitFirst));
  ordered("admission-first-exact-admission-committed",await admit(admitFirst));
- ordered("admission-first-hold-durable-pending",await requestHold(admitFirst)==="pending_review");
+ ordered("admission-first-hold-durable-pending",await requestHold(admitFirst,"admitted")==="pending_review");
  ordered("pending-not-falsely-applied",(await observePrivateProtection(db,protectionScope(admitFirst)))?.activeHolds===0);
  ordered("pending-request-blocks-second-admission",!await admit(admitFirst));
  // Both actual D1 calls are in flight concurrently at the JS boundary;
@@ -209,6 +242,12 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
  ordered("all-hold-requests-durable",durable?.n===4);
  ordered("all-ordering-objects-preserved",await present(holdFirst)&&await present(claimFirst)&&await present(admitFirst)&&await present(racing));
  ordered("no-removal-receipt-for-reservation-or-admission",!(await status(claimFirst))&&!(await status(admitFirst))&&!(await status(racing)));
+ if(orderBound){
+  const witness=await get(`SELECT count(*) AS n FROM gc_local_order_context c JOIN gc_local_order_hold h
+   ON (h.request_id,h.generation)=(c.hold_request_id,c.generation)
+   WHERE (c.stage='reserved' AND h.outcome='applied') OR (c.stage='admitted' AND h.outcome='pending_review')`);
+  handoffCheck("both-exact-handoff-holds-durable",witness?.n===2);
+ }
  const held=await seed(),positive=await seed(),uncertain=await seed();
  await recordPrivateProtection(db,protectionScope(held),{requestId:uuid(),approvalRef:uuid(),expectedRevision:0,change:{action:"hold",holdId:uuid()}});
  check("active-hold-blocks-fixture-intent",!await start(held));
@@ -298,5 +337,6 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
   actualLocalR2:true,fixtureReceiptOnly:true,authenticatedReceipt:false,signedFixtureReceipt:true,concurrentHoldOrderingQualified:false,
   ordering:{cases:orderChecks.length,checks:orderChecks,concurrentAdmissionWon:won,concurrentHoldOutcome:holdOutcome,actualD1:true,allBytesPreserved:true,holdChangeCounts,providerInFlightOrderingQualified:false},
   contextBinding:{enabled:bound,cases:contextChecks.length,checks:contextChecks,consumerReferenceGraphCertified:false},
+  orderingContext:{enabled:orderBound,cases:handoffChecks.length,checks:handoffChecks,distributedOrderingQualified:false},
   productionApproved:false,quotaReleaseAuthorized:false};
 }
