@@ -56,7 +56,7 @@ try{
   if(new URL(request.url).pathname!=="/__local-removal-fixture")return worker.fetch(request,env);
   if(request.method!=="POST"||request.headers.get("x-fixture-token")!==${JSON.stringify(fixtureToken)}||invoked)return new Response(null,{status:404});
   invoked=true;
-  try{return Response.json(await qualifyLocalRemoval(env,${JSON.stringify(orgA)},${JSON.stringify(secretA)},${JSON.stringify(fixtureSigningJwk)},${JSON.stringify(receiptChallenge)},async identity=>({...identity,referenceRevision:"7",protectionRevision:0,fixturePolicy:"synthetic-foundation-v1"})));}
+  try{return Response.json(await qualifyLocalRemoval(env,${JSON.stringify(orgA)},${JSON.stringify(secretA)},${JSON.stringify(fixtureSigningJwk)},${JSON.stringify(receiptChallenge)},async identity=>({...identity,referenceRevision:"7",protectionRevision:0,fixturePolicy:"synthetic-foundation-v1"}),async identity=>({...identity,referenceRevision:"3",legalHold:true})));}
   catch(e){return Response.json({result:"FAIL",reason:e instanceof Error?e.message:"unknown"},{status:500});}
  }};
  `,{mode:0o600});
@@ -129,6 +129,9 @@ try{
  assert.equal(removalReport.result,"PASS");
  assert.equal(removalReport.cases,12);
  assert.equal(removalReport.ordering.cases,18);
+ assert.equal(removalReport.orderingContext.enabled,true);
+ assert.equal(removalReport.orderingContext.cases,9);
+ assert.equal(removalReport.orderingContext.distributedOrderingQualified,false);
  for(const name of ["reservation-cancelled-before-admission","admission-first-hold-durable-pending","concurrent-order-consistent","no-removal-receipt-for-reservation-or-admission"])
   assert.ok(removalReport.ordering.checks.includes(name),name);
  assert.equal(removalReport.ordering.concurrentHoldOutcome,removalReport.ordering.concurrentAdmissionWon?"pending_review":"applied");
@@ -143,6 +146,16 @@ try{
  assert.equal(removalReport.contextBinding.enabled,true);
  assert.equal(removalReport.contextBinding.cases,8);
  assert.equal(removalReport.contextBinding.consumerReferenceGraphCertified,false);
+ const orderingRows=(await protectionSql("SELECT c.stage,c.context_json,c.hold_request_id,h.outcome,h.generation FROM gc_local_order_context c JOIN gc_local_order_hold h ON (h.request_id,h.generation)=(c.hold_request_id,c.generation) ORDER BY c.stage"))[0].results;
+ assert.equal(orderingRows.length,2);
+ for(const row of orderingRows){
+  const context=JSON.parse(row.context_json);
+  assert.equal(context.holdRequestId,row.hold_request_id);
+  assert.equal(context.generation,row.generation);
+  assert.equal(context.stage,row.stage);
+  assert.equal(context.legalHold,true);
+  assert.equal(row.outcome,row.stage==="reserved"?"applied":"pending_review");
+ }
  const evidenceRows=(await protectionSql("SELECT r.*,s.token FROM gc_local_removal_fixture r LEFT JOIN gc_local_signed_receipt s ON r.receipt_id=s.receipt_id ORDER BY r.state"))[0].results;
  assert.equal(evidenceRows.length,2);
  const positive=evidenceRows.find(x=>x.state==="receipted"),uncertain=evidenceRows.find(x=>x.state==="uncertain");
