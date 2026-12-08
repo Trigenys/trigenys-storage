@@ -80,13 +80,25 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
     acknowledged?"receipted":"uncertain",acknowledged?uuid():null,x.request,x.generation);
   return status(x);
  };
- // Candidate ordering only: claim means review reservation, never permission
- // to delete. Both admission commands are atomic D1 statements. Do not remove
- // any object from this subcampaign, including a claim-first object.
+ // Candidate ordering only: claim means cancellable review reservation.
+ // Admission is a separate durable fixture event; no object removal from
+ // this subcampaign, including an admitted object. D1 does not enclose R2 I/O.
  await sql(`CREATE TABLE gc_local_order_claim(
   generation TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE,
   FOREIGN KEY(generation) REFERENCES private_document_generation(generation)
  ) STRICT`);
+ await sql(`CREATE TABLE gc_local_order_admission(
+  generation TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE,
+  FOREIGN KEY(generation) REFERENCES gc_local_order_claim(generation)
+ ) STRICT`);
+ await sql(`CREATE TRIGGER gc_local_order_admission_guard BEFORE INSERT ON gc_local_order_admission
+ BEGIN
+  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM gc_local_order_claim WHERE generation=NEW.generation AND request_id=NEW.request_id)
+    OR EXISTS(SELECT 1 FROM gc_local_order_hold WHERE generation=NEW.generation)
+    OR EXISTS(SELECT 1 FROM private_document_protection_event WHERE generation=NEW.generation)
+    OR EXISTS(SELECT 1 FROM private_document_write_attempt WHERE generation=NEW.generation AND state='in_flight')
+  THEN RAISE(ABORT,'reservation not eligible for fixture admission') END;
+ END`);
  await sql(`CREATE TABLE gc_local_order_hold(
   request_id TEXT PRIMARY KEY, generation TEXT NOT NULL,
   hold_id TEXT NOT NULL UNIQUE, approval_ref TEXT NOT NULL,
@@ -101,7 +113,7 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
   THEN RAISE(ABORT,'protection or unresolved write exists') END;
  END`);
  await sql(`CREATE TRIGGER gc_local_order_hold_guard BEFORE INSERT ON gc_local_order_hold
- WHEN NEW.outcome<>CASE WHEN EXISTS(SELECT 1 FROM gc_local_order_claim WHERE generation=NEW.generation)
+ WHEN NEW.outcome<>CASE WHEN EXISTS(SELECT 1 FROM gc_local_order_admission WHERE generation=NEW.generation)
  THEN 'pending_review' ELSE 'applied' END
  BEGIN SELECT RAISE(ABORT,'hold decision inconsistent with claim'); END`);
  // Applied hold is committed with its request in the same D1 statement.
@@ -116,7 +128,7 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
   NEW.request_id,'hold',NEW.hold_id,NEW.approval_ref
  FROM private_document_generation g WHERE g.generation=NEW.generation;
  END`);
- for(const table of ["gc_local_order_claim","gc_local_order_hold"]){
+ for(const table of ["gc_local_order_claim","gc_local_order_admission","gc_local_order_hold"]){
   // Table names are fixed above; no request-derived SQL.
   for(const action of ["UPDATE","DELETE"])
    await sql(`CREATE TRIGGER ${table}_keep_${action.toLowerCase()} BEFORE ${action} ON ${table}
@@ -137,10 +149,26 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
   ensure(res.meta?.changes===0||res.meta?.changes===1,"unconfirmed claim");
   return res.meta.changes===1;
  }
+ async function admit(x){
+  // Admission is a second atomic D1 statement. A prior applied hold cancels
+  // eligibility, even if the historical reservation remains immutable.
+  const res=await sql(`INSERT INTO gc_local_order_admission(generation,request_id)
+   SELECT c.generation,c.request_id FROM gc_local_order_claim c
+   JOIN private_document_generation g ON g.generation=c.generation
+   JOIN private_document d ON (g.app,g.organization_id,g.establishment_id,g.document_id)=(d.app,d.organization_id,d.establishment_id,d.id)
+   WHERE c.generation=? AND c.request_id=? AND d.state='revoked'
+   AND NOT EXISTS(SELECT 1 FROM gc_local_order_admission WHERE generation=c.generation)
+   AND NOT EXISTS(SELECT 1 FROM gc_local_order_hold WHERE generation=c.generation)
+   AND NOT EXISTS(SELECT 1 FROM private_document_protection_event WHERE generation=c.generation)
+   AND NOT EXISTS(SELECT 1 FROM private_document_write_attempt WHERE generation=c.generation AND state='in_flight')
+   AND EXISTS(SELECT 1 FROM private_document_write_attempt WHERE generation=c.generation AND state='settled')`,x.generation,x.request);
+  ensure(res.meta?.changes===0||res.meta?.changes===1,"unconfirmed fixture admission");
+  return res.meta.changes===1;
+ }
  async function requestHold(x){
   const requestId=uuid(),holdId=uuid(),approvalRef=uuid();
   const res=await sql(`INSERT INTO gc_local_order_hold
-   SELECT ?,g.generation,?,?,CASE WHEN EXISTS(SELECT 1 FROM gc_local_order_claim WHERE generation=g.generation)
+   SELECT ?,g.generation,?,?,CASE WHEN EXISTS(SELECT 1 FROM gc_local_order_admission WHERE generation=g.generation)
     THEN 'pending_review' ELSE 'applied' END
    FROM private_document_generation g WHERE g.generation=?`,requestId,holdId,approvalRef,x.generation);
   // D1 changes includes trigger side effects; never infer a business receipt
@@ -157,24 +185,30 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
   holdChangeCounts.push({outcome:row.outcome,changes:res.meta.changes,matchingEvents:row.matching_events});
   return row.outcome;
  }
- const holdFirst=await seed(),claimFirst=await seed(),racing=await seed();
+ const holdFirst=await seed(),claimFirst=await seed(),admitFirst=await seed(),racing=await seed();
  ordered("hold-first-committed",await requestHold(holdFirst)==="applied");
  ordered("hold-first-blocks-claim",!await claim(holdFirst));
  ordered("hold-first-real-protection",(await observePrivateProtection(db,protectionScope(holdFirst)))?.activeHolds===1);
  ordered("claim-first-reservation-committed",await claim(claimFirst));
- ordered("claim-first-hold-durable-pending",await requestHold(claimFirst)==="pending_review");
- ordered("pending-not-falsely-applied",(await observePrivateProtection(db,protectionScope(claimFirst)))?.activeHolds===0);
- ordered("pending-request-blocks-second-claim",!await claim(claimFirst));
+ ordered("reservation-first-hold-applied",await requestHold(claimFirst)==="applied");
+ ordered("reservation-cancelled-before-admission",!await admit(claimFirst));
+ ordered("cancelled-reservation-real-protection",(await observePrivateProtection(db,protectionScope(claimFirst)))?.activeHolds===1);
+ ordered("admission-first-reservation-committed",await claim(admitFirst));
+ ordered("admission-first-exact-admission-committed",await admit(admitFirst));
+ ordered("admission-first-hold-durable-pending",await requestHold(admitFirst)==="pending_review");
+ ordered("pending-not-falsely-applied",(await observePrivateProtection(db,protectionScope(admitFirst)))?.activeHolds===0);
+ ordered("pending-request-blocks-second-admission",!await admit(admitFirst));
  // Both actual D1 calls are in flight concurrently at the JS boundary;
- // the runtime serializes their statements. Either committed order is valid.
- const [won,holdOutcome]=await Promise.all([claim(racing),requestHold(racing)]);
+ // the runtime serializes admission versus hold after a review reservation.
+ ordered("concurrent-review-reserved",await claim(racing));
+ const [won,holdOutcome]=await Promise.all([admit(racing),requestHold(racing)]);
  ordered("concurrent-order-consistent",won?holdOutcome==="pending_review":holdOutcome==="applied");
  const observed=await observePrivateProtection(db,protectionScope(racing));
  ordered("concurrent-outcome-matches-protection",observed?.activeHolds===(won?0:1));
- const durable=await get("SELECT count(*) AS n FROM gc_local_order_hold WHERE generation IN (?,?,?)",holdFirst.generation,claimFirst.generation,racing.generation);
- ordered("all-hold-requests-durable",durable?.n===3);
- ordered("all-ordering-objects-preserved",await present(holdFirst)&&await present(claimFirst)&&await present(racing));
- ordered("no-removal-receipt-for-claim",!(await status(claimFirst))&&!(await status(racing)));
+ const durable=await get("SELECT count(*) AS n FROM gc_local_order_hold WHERE generation IN (?,?,?,?)",holdFirst.generation,claimFirst.generation,admitFirst.generation,racing.generation);
+ ordered("all-hold-requests-durable",durable?.n===4);
+ ordered("all-ordering-objects-preserved",await present(holdFirst)&&await present(claimFirst)&&await present(admitFirst)&&await present(racing));
+ ordered("no-removal-receipt-for-reservation-or-admission",!(await status(claimFirst))&&!(await status(admitFirst))&&!(await status(racing)));
  const held=await seed(),positive=await seed(),uncertain=await seed();
  await recordPrivateProtection(db,protectionScope(held),{requestId:uuid(),approvalRef:uuid(),expectedRevision:0,change:{action:"hold",holdId:uuid()}});
  check("active-hold-blocks-fixture-intent",!await start(held));
@@ -262,7 +296,7 @@ export async function qualifyLocalRemoval(env,org,secret,signerJwk,challenge,rev
  ensure((await get("SELECT count(*) AS n FROM gc_local_signed_receipt")).n===1,"unexpected signed receipts");
  return {result:"PASS",probe:"private-document-removal-local",cases:checks.length,checks,
   actualLocalR2:true,fixtureReceiptOnly:true,authenticatedReceipt:false,signedFixtureReceipt:true,concurrentHoldOrderingQualified:false,
-  ordering:{cases:orderChecks.length,checks:orderChecks,concurrentClaimWon:won,concurrentHoldOutcome:holdOutcome,actualD1:true,allBytesPreserved:true,holdChangeCounts,providerInFlightOrderingQualified:false},
+  ordering:{cases:orderChecks.length,checks:orderChecks,concurrentAdmissionWon:won,concurrentHoldOutcome:holdOutcome,actualD1:true,allBytesPreserved:true,holdChangeCounts,providerInFlightOrderingQualified:false},
   contextBinding:{enabled:bound,cases:contextChecks.length,checks:contextChecks,consumerReferenceGraphCertified:false},
   productionApproved:false,quotaReleaseAuthorized:false};
 }

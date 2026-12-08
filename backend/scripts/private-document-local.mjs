@@ -128,7 +128,10 @@ try{
  assert.equal(removal.status,200,JSON.stringify(removalReport));
  assert.equal(removalReport.result,"PASS");
  assert.equal(removalReport.cases,12);
- assert.equal(removalReport.ordering.cases,12);
+ assert.equal(removalReport.ordering.cases,18);
+ for(const name of ["reservation-cancelled-before-admission","admission-first-hold-durable-pending","concurrent-order-consistent","no-removal-receipt-for-reservation-or-admission"])
+  assert.ok(removalReport.ordering.checks.includes(name),name);
+ assert.equal(removalReport.ordering.concurrentHoldOutcome,removalReport.ordering.concurrentAdmissionWon?"pending_review":"applied");
  assert.equal(removalReport.ordering.allBytesPreserved,true);
  assert.equal(removalReport.ordering.providerInFlightOrderingQualified,false);
  assert.equal(removalReport.authenticatedReceipt,false);
