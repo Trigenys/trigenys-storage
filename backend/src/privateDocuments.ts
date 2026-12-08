@@ -1,4 +1,5 @@
 import type { Env } from "./worker.ts";
+import { admitPrivateWrite, settlePrivateWrite } from "./privateDocumentWriteAdmission.ts";
 
 const MAX=8*1024*1024;
 const UUID="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -97,9 +98,15 @@ export async function privateDocuments(request:Request,env:Env,deps:Deps):Promis
    if(row.state==="pending"){
     // Atomic create-if-absent. No overwrite even on simultaneous retry; on
     // ambiguous failure retain pending metadata and reconcile identical bytes.
+    // Opt-in candidate: D1 serializes pending-state admission with revoke.
+    // Do not infer closed admission for legacy/mixed-version writers.
+    const fenced=env.PRIVATE_DOCUMENT_GC_ADMISSION_ENABLED==="true";
+    const attempt=fenced?await admitPrivateWrite(env.DB,s):null;
+    if(fenced&&attempt===null)return fail("DOCUMENT_CONFLICT",409);
     await env.MEDIA_BUCKET.put(row.object_key,bytes,{
      onlyIf:{etagDoesNotMatch:"*"},sha256:expected,httpMetadata:{contentType:"application/pdf"}
     });
+    if(attempt!==null)await settlePrivateWrite(env.DB,s,attempt);
    }
    if(!await verifiedBytes(env,s,row))return fail("OBJECT_INTEGRITY_UNAVAILABLE",503);
    await env.DB.prepare("UPDATE private_document SET state='ready',ready_at=datetime('now') WHERE app=? AND organization_id=? AND establishment_id=? AND id=? AND state='pending'").bind(...s).run();
