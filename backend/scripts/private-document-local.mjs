@@ -132,6 +132,15 @@ try{
  assert.equal(removalReport.orderingContext.enabled,true);
  assert.equal(removalReport.orderingContext.cases,9);
  assert.equal(removalReport.orderingContext.distributedOrderingQualified,false);
+ assert.equal(removalReport.uncertaintyReview.cases,5);
+ assert.equal(removalReport.uncertaintyReview.modeledLostAcknowledgement,true);
+ assert.equal(removalReport.uncertaintyReview.actualConcurrentIoQualified,false);
+ const uncertainHoldRows=(await protectionSql("SELECT h.outcome,a.request_id AS admission,r.request_id,r.state,r.receipt_id FROM gc_local_removal_fixture r JOIN gc_local_order_admission a ON (a.generation,a.request_id)=(r.generation,r.request_id) JOIN gc_local_order_hold h ON h.generation=r.generation WHERE r.state='uncertain'"))[0].results;
+ assert.equal(uncertainHoldRows.length,1);
+ assert.equal(uncertainHoldRows[0].outcome,"pending_review");
+ assert.equal(uncertainHoldRows[0].admission,uncertainHoldRows[0].request_id);
+ assert.equal(uncertainHoldRows[0].receipt_id,null);
+
  for(const name of ["reservation-cancelled-before-admission","admission-first-hold-durable-pending","concurrent-order-consistent","no-removal-receipt-for-reservation-or-admission"])
   assert.ok(removalReport.ordering.checks.includes(name),name);
  assert.equal(removalReport.ordering.concurrentHoldOutcome,removalReport.ordering.concurrentAdmissionWon?"pending_review":"applied");
