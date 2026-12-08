@@ -259,8 +259,25 @@ try{
  await writeFile(path.join(tmp,"repository-password"),bundleEnv.RESTIC_PASSWORD+"\n",{mode:0o600});
  console.log("PASS independent synthetic request budgets for basic and recovery scenarios");
  await writeFile(path.join(tmp,"anchor-transport"),otherSecret+"\n",{mode:0o600});
+ // Aggregate only the synthetic recovery scope in the disposable D1 registry.
+ async function bundleCapacity(){
+  const [objects]=(await protectionSql("SELECT coalesce(sum(size_bytes),0) AS bytes,count(*) AS objects,coalesce(max(size_bytes),0) AS largestObjectBytes FROM backup_object WHERE tenant='fixture-a' AND repository='daily' AND state<>'deleted'"))[0].results;
+  const [requests]=(await protectionSql("SELECT day,day_requests AS dailyRequests,minute,minute_requests AS minuteRequests FROM backup_request_budget WHERE tenant='fixture-a' AND repository='daily'"))[0].results;
+  assert.ok(requests,"missing synthetic request counters");
+  for(const n of [...Object.values(objects),...Object.values(requests)])assert.ok(Number.isSafeInteger(n)&&n>=0,"invalid synthetic capacity counter");
+  return {...objects,...requests};
+ }
+ const capacityBefore=await bundleCapacity();
  console.log("START isolated recovery bundle and independent anchor canary");
  await run("python3",[path.resolve(backend,"../clients/test_recovery_bundle_local.py"),origin,tmp],cleanEnv,180000,"inherit");
+ const capacityAfter=await bundleCapacity();
+ const dailyDelta=capacityBefore.day===capacityAfter.day?capacityAfter.dailyRequests-capacityBefore.dailyRequests:null;
+ assert.ok(dailyDelta===null||dailyDelta>0,"invalid daily counter delta");
+ assert.ok(capacityAfter.bytes>capacityBefore.bytes&&capacityAfter.objects>capacityBefore.objects,"missing retained backup objects");
+ console.log(JSON.stringify({probe:"storage-recovery-bundle-capacity",scope:"fixture-a/daily",before:capacityBefore,after:capacityAfter,
+  retainedAddedBytes:capacityAfter.bytes-capacityBefore.bytes,retainedAddedObjects:capacityAfter.objects-capacityBefore.objects,
+  dailyRequestsDelta:dailyDelta,peakMinuteRequests:null,peakObjectOccupancy:null,productionApproved:false,
+  limitation:"whole synthetic bundle and verification; net retained usage only, not peak or Insight capacity"}));
  console.log("PASS real Restic init/backup/check/restore, isolation, ranges and immutable retry");
  console.log("PASS local workerd/D1/R2 HTTP canary (emulators, not hosted Cloudflare)");
 }finally{
