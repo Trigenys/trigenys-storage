@@ -8,9 +8,10 @@ type Scope = [string,string,string,string];
 export async function admitPrivateWrite(db:DatabaseBinding,s:Scope):Promise<string|null>{
  const attempt=crypto.randomUUID();
  const result=await db.prepare(`INSERT INTO private_document_write_attempt
-   (app,organization_id,establishment_id,document_id,attempt_id,state)
-   SELECT app,organization_id,establishment_id,id,?,'in_flight' FROM private_document
-   WHERE app=? AND organization_id=? AND establishment_id=? AND id=? AND state='pending'`)
+   (app,organization_id,establishment_id,document_id,attempt_id,state,generation)
+   SELECT d.app,d.organization_id,d.establishment_id,d.id,?,'in_flight',g.generation FROM private_document d
+   LEFT JOIN private_document_generation g ON (g.app,g.organization_id,g.establishment_id,g.document_id)=(d.app,d.organization_id,d.establishment_id,d.id)
+   WHERE d.app=? AND d.organization_id=? AND d.establishment_id=? AND d.id=? AND d.state='pending'`)
    .bind(attempt,...s).run();
  if(result.meta?.changes===0)return null;
  if(result.meta?.changes!==1)throw Error("WRITE_ADMISSION_UNCONFIRMED");

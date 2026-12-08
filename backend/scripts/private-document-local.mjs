@@ -73,7 +73,7 @@ try{
  // disposable data and count aggregates; no secrets or object keys emitted.
  const observation=await new Promise((resolve,reject)=>{
   const child=spawn(wrangler,["d1","execute","DB","--local","--config",config,"--persist-to",persist,"--json","--command",
-    "SELECT count(*) AS attempts, sum(CASE WHEN state='in_flight' THEN 1 ELSE 0 END) AS unresolved FROM private_document_write_attempt"],{cwd:backend,env:cleanEnv,stdio:["ignore","pipe","ignore"]});
+    "SELECT count(*) AS attempts, sum(CASE WHEN a.state='in_flight' THEN 1 ELSE 0 END) AS unresolved, sum(CASE WHEN a.generation IS NULL OR g.generation IS NULL THEN 1 ELSE 0 END) AS unmatched FROM private_document_write_attempt a LEFT JOIN private_document_generation g ON (a.app,a.organization_id,a.establishment_id,a.document_id,a.generation)=(g.app,g.organization_id,g.establishment_id,g.document_id,g.generation)"],{cwd:backend,env:cleanEnv,stdio:["ignore","pipe","ignore"]});
   let stdout="";const timer=setTimeout(()=>{child.kill();reject(Error("local admission observation timed out"));},30000);
   child.stdout.on("data",b=>{stdout+=b.toString();});
   child.once("error",e=>{clearTimeout(timer);reject(e);});
@@ -82,7 +82,8 @@ try{
  const row=observation[0].results[0];
  assert.ok(Number.isInteger(row.attempts)&&row.attempts>=2,"missing D1 write journal");
  assert.equal(row.unresolved,0,"unexpected unresolved local canary writes");
- console.log(JSON.stringify({result:"PASS",probe:"private-document-write-admission-local",attempts:row.attempts,unresolved:row.unresolved,productionApproved:false}));
+ assert.equal(row.unmatched,0,"local write generation missing or mismatched");
+ console.log(JSON.stringify({result:"PASS",probe:"private-document-write-admission-local",attempts:row.attempts,unresolved:row.unresolved,unmatched:row.unmatched,productionApproved:false}));
  // Real Restic client against the same isolated workerd/R2/D1 runtime.
  const repo=origin+"/v1/backup-repositories/fixture-c/daily/";
  const env={...cleanEnv,RESTIC_REPOSITORY:"rest:"+repo,RESTIC_REST_USERNAME:"fixture-c",RESTIC_REST_PASSWORD:backupSecret,RESTIC_PASSWORD:randomBytes(32).toString("hex"),RESTIC_CACHE_DIR:path.join(tmp,"restic-cache")};
