@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import worker,{type Env} from "../src/worker.ts";
+import { observePrivateProtection, recordPrivateProtection } from "../src/privateDocumentProtection.ts";
 
 const org="00000000-0000-4000-8000-000000000001",other="00000000-0000-4000-8000-000000000002";
 const school="00000000-0000-4000-8000-000000000011",doc="00000000-0000-4000-8000-000000000021";
@@ -17,6 +18,7 @@ function setup(legacy=false){
  if(legacy)db.prepare("INSERT INTO private_document(app,organization_id,establishment_id,id,object_key,sha256,size_bytes,state) VALUES(?,?,?,?,?,?,?,'pending')")
   .run("alpha",org,school,doc,"private-documents/v1/alpha/"+org+"/"+school+"/"+doc+".pdf",createHash("sha256").update(pdf()).digest("hex"),pdf().byteLength);
  db.exec(readFileSync(new URL("../migrations/0009_private_document_generation.sql",import.meta.url),"utf8"));
+ db.exec(readFileSync(new URL("../migrations/0010_private_document_protection.sql",import.meta.url),"utf8"));
  const objects=new Map<string,ArrayBuffer>();let failOnce=false,puts=0;
  let beforePut:(()=>Promise<void>)|undefined;
  const env:Env={
@@ -185,5 +187,72 @@ test("pre-migration legacy document is not backfilled or mistaken for generation
   assert.equal(s.db.prepare("SELECT generation FROM private_document_write_attempt").get()?.generation,null);
   assert.equal((await s.call(s.path()+"/revoke","POST")).status,200);
   assert.equal((await s.put()).status,409);
+ }finally{s.close();}
+});
+
+const protectionId=(n:number)=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
+const protectionScope=(s:ReturnType<typeof setup>)=>({app:"alpha",organizationId:org,establishmentId:school,documentId:doc,
+ generation:String(s.db.prepare("SELECT generation FROM private_document_generation WHERE organization_id=? AND establishment_id=?").get(org,school)?.generation)});
+test("independent holds survive revocation and release of only one hold",async()=>{
+ const s=setup();try{
+  assert.equal((await s.put()).status,200);
+  const scope=protectionScope(s),db=s.env.DB;
+  const before=await observePrivateProtection(db,scope);
+  assert.deepEqual(before,{revision:0,activeHolds:0,retentionFloorMs:null,policyApproved:false,protectionState:"unknown",removalAuthorized:false});
+  const first={requestId:protectionId(100),approvalRef:protectionId(200),expectedRevision:0,change:{action:"hold" as const,holdId:protectionId(300)}};
+  assert.deepEqual(await recordPrivateProtection(db,scope,first),{revision:1,replay:false,removalAuthorized:false});
+  assert.equal((await s.call(s.path()+"/revoke","POST")).status,200);
+  await recordPrivateProtection(db,scope,{requestId:protectionId(101),approvalRef:protectionId(201),expectedRevision:1,change:{action:"hold",holdId:protectionId(301)}});
+  assert.equal((await observePrivateProtection(db,scope))?.activeHolds,2);
+  await recordPrivateProtection(db,scope,{requestId:protectionId(102),approvalRef:protectionId(202),expectedRevision:2,change:{action:"release_hold",holdId:protectionId(300)}});
+  const one=await observePrivateProtection(db,scope);
+  assert.equal(one?.activeHolds,1);assert.equal(one?.protectionState,"held");
+  await recordPrivateProtection(db,scope,{requestId:protectionId(103),approvalRef:protectionId(203),expectedRevision:3,change:{action:"release_hold",holdId:protectionId(301)}});
+  const last=await observePrivateProtection(db,scope);
+  assert.equal(last?.activeHolds,0);assert.equal(last?.protectionState,"unknown");assert.equal(last?.removalAuthorized,false);
+  assert.equal(s.objects.size,1);
+ }finally{s.close();}
+});
+test("protection commands replay exact intent and reject stale or mismatched scope and hold",async()=>{
+ const s=setup();try{
+  assert.equal((await s.put()).status,200);
+  const scope=protectionScope(s),db=s.env.DB;
+  const d={requestId:protectionId(110),approvalRef:protectionId(210),expectedRevision:0,change:{action:"hold" as const,holdId:protectionId(310)}};
+  await recordPrivateProtection(db,scope,d);
+  assert.deepEqual(await recordPrivateProtection(db,scope,d),{revision:1,replay:true,removalAuthorized:false});
+  await assert.rejects(recordPrivateProtection(db,scope,{...d,approvalRef:protectionId(211)}),/PROTECTION_CONFLICT/);
+  await assert.rejects(recordPrivateProtection(db,scope,{...d,requestId:protectionId(111)}),/PROTECTION_CONFLICT/);
+  for(const foreign of [{...scope,organizationId:other},{...scope,establishmentId:protectionId(12)},{...scope,generation:"0".repeat(32)}]){
+   assert.equal(await observePrivateProtection(db,foreign),null);
+   await assert.rejects(recordPrivateProtection(db,foreign,d),/PROTECTION_CONFLICT/);
+  }
+  await assert.rejects(recordPrivateProtection(db,scope,{...d,requestId:protectionId(112),expectedRevision:1,change:{action:"release_hold",holdId:protectionId(999)}}),/hold not active/);
+  await assert.rejects(recordPrivateProtection(db,scope,{...d,requestId:protectionId(113),expectedRevision:1}),/hold identity already used/);
+  assert.equal((await observePrivateProtection(db,scope))?.revision,1);
+ }finally{s.close();}
+});
+test("retention floor can only increase and journal remains immutable",async()=>{
+ const s=setup();try{
+  assert.equal((await s.put()).status,200);
+  const scope=protectionScope(s),db=s.env.DB;
+  const d={requestId:protectionId(120),approvalRef:protectionId(220),expectedRevision:0,change:{action:"retain_until" as const,retentionUntilMs:1000}};
+  await recordPrivateProtection(db,scope,d);
+  await assert.rejects(recordPrivateProtection(db,scope,{...d,requestId:protectionId(121),expectedRevision:1,change:{action:"retain_until",retentionUntilMs:999}}),/retention floor must increase/);
+  await recordPrivateProtection(db,scope,{...d,requestId:protectionId(122),expectedRevision:1,change:{action:"retain_until",retentionUntilMs:2000}});
+  const v=await observePrivateProtection(db,scope);
+  assert.equal(v?.retentionFloorMs,2000);assert.equal(v?.policyApproved,false);assert.equal(v?.removalAuthorized,false);
+  assert.throws(()=>s.db.exec("UPDATE private_document_protection_event SET approval_ref='00000000-0000-4000-8000-000000000999'"),/append-only/);
+  assert.throws(()=>s.db.exec("DELETE FROM private_document_protection_event"),/retain protection evidence/);
+  assert.throws(()=>s.db.exec("INSERT OR REPLACE INTO private_document_protection_event SELECT * FROM private_document_protection_event LIMIT 1"),/retain original protection request/);
+  assert.equal(s.db.prepare("SELECT count(*) AS n FROM private_document_protection_event").get()?.n,2);
+ }finally{s.close();}
+});
+test("legacy document cannot acquire generation-scoped protection evidence by guessing generation",async()=>{
+ const s=setup(true);try{
+  assert.equal((await s.put()).status,200);
+  const scope={app:"alpha",organizationId:org,establishmentId:school,documentId:doc,generation:"1".repeat(32)};
+  assert.equal(await observePrivateProtection(s.env.DB,scope),null);
+  await assert.rejects(recordPrivateProtection(s.env.DB,scope,{requestId:protectionId(130),approvalRef:protectionId(230),expectedRevision:0,change:{action:"hold",holdId:protectionId(330)}}),/PROTECTION_CONFLICT/);
+  assert.equal(s.db.prepare("SELECT count(*) AS n FROM private_document_protection_event").get()?.n,0);
  }finally{s.close();}
 });
