@@ -159,8 +159,8 @@ try{
  await verify(positive.token);pass("trusted-key-exact-journal");
  await verify(positive.token);pass("idempotent-verification");
  assert.equal(uncertain.token,null);pass("uncertain-absence-unsigned");
- const wrong=await generateKeyPair("ES256");
- await assert.rejects(verify(positive.token,expected,wrong.publicKey));pass("wrong-key-rejected");
+ const wrongSigningKey=await generateKeyPair("ES256");
+ await assert.rejects(verify(positive.token,expected,wrongSigningKey.publicKey));pass("wrong-key-rejected");
  const parts=positive.token.split(".");
  const changed=Buffer.from(JSON.stringify({...expected,receiptId:randomUUID()})).toString("base64url");
  await assert.rejects(verify([parts[0],changed,parts[2]].join(".")));pass("tampered-payload-rejected");
