@@ -1,3 +1,4 @@
+import { signedImages, purgeExpiredImages, sweepPrivateImageOrphans } from "./signedImages.ts";
 import { backupRepositories } from "./backupRepositories.ts";
 import { privateDocuments } from "./privateDocuments.ts";
 import { runMigrationBatch } from "./migration.ts";
@@ -13,6 +14,7 @@ export interface BucketBinding {
   put(key: string, body: ArrayBuffer, options?: { httpMetadata?: { contentType: string }; onlyIf?: { etagDoesNotMatch: string }; sha256?: string }): Promise<unknown>;
   get(key: string): Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string }; size?: number } | null>;
   delete(key: string): Promise<void>;
+  list?(options: { prefix: string; limit: number; cursor?: string }): Promise<{ objects: { key: string; uploaded: Date }[]; truncated: boolean; cursor?: string }>;
 }
 export interface Env {
   MEDIA_BUCKET: BucketBinding;
@@ -33,6 +35,9 @@ export interface Env {
 }
 type Tenant = {
   secret?: string; allowedOrigins?: string[]; maxBytes?: number;
+  allowedContentTypes?: ("image/webp" | "image/png")[];
+  objectTtlSeconds?: number;
+  signedUrlTtlSeconds?: number;
   /** End-user auth for tenants without a trusted backend (see firebaseAuth.ts). */
   auth?: FirebaseAuthConfig;
   /** Visibility of end-user uploads. "private" keeps media hidden until a moderator publishes it. */
@@ -351,12 +356,19 @@ async function serve(env: Env, key: string, tenant: string, id: string, cacheCon
 }
 export default {
   async scheduled(_event: unknown, env: Env): Promise<void> {
+    // Numeric summaries only; never log source URLs, credentials or capabilities.
+    const purge = await purgeExpiredImages(env);
+    console.log("Private image expiry", JSON.stringify(purge));
+    const sweep = await sweepPrivateImageOrphans(env);
+    console.log("Private image reconciliation", JSON.stringify(sweep));
     const result = await runMigrationBatch(env);
-    // Numeric summary only; never log source URLs, tenants' secrets or URLs.
     console.log('Storage migration', JSON.stringify(result));
   },
   async fetch(request: Request,env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/v1/tenants/") || url.pathname.startsWith("/v1/private/")) {
+      return signedImages(request, env, { tenantMap: parseTenantMap(env.TENANT_CONFIG_JSON), equalSecrets, hmac, readLimited, isWebP });
+    }
     if (url.pathname.startsWith("/v1/backup-repositories/")) return backupRepositories(request,env,equalSecrets);
     if (url.pathname.startsWith("/v1/private-documents/")) return privateDocuments(request,env,{equalSecrets});
     if (request.method === "OPTIONS" && (url.pathname.startsWith("/v1/uploads/") || url.pathname.startsWith("/v1/media/"))) {
