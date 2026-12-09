@@ -1,6 +1,7 @@
 // Runs the exact Worker under Wrangler/workerd with disposable local D1/R2.
 // No cloud credentials, remote bindings, deploy, production config or real data.
 import assert from "node:assert/strict";
+import {recoveryRateBounds} from "./recovery-rate-bounds.mjs";
 import {generateKeyPair,exportJWK,jwtVerify,SignJWT} from "jose";
 import {spawn} from "node:child_process";
 import {randomUUID,randomBytes,createHash} from "node:crypto";
@@ -271,22 +272,17 @@ try{
  console.log("START isolated recovery bundle and independent anchor canary");
  await run("python3",[path.resolve(backend,"../clients/test_recovery_bundle_local.py"),origin,tmp],cleanEnv,180000,"inherit");
  const capacityAfter=await bundleCapacity();
- const dailyDelta=capacityBefore.day===capacityAfter.day?capacityAfter.dailyRequests-capacityBefore.dailyRequests:null;
- // Bounds from the existing non-invasive counter snapshots, not extra writes.
- const sameMinute=capacityBefore.minute===capacityAfter.minute;
- const rateLowerBound=Math.max(capacityBefore.minuteRequests,capacityAfter.minuteRequests);
- const rateUpperBound=sameMinute?capacityAfter.minuteRequests:
-  dailyDelta===null?null:capacityBefore.minuteRequests+dailyDelta;
- assert.ok(rateUpperBound===null||rateUpperBound>=rateLowerBound,"inconsistent minute bounds");
+ const rate=recoveryRateBounds(capacityBefore,capacityAfter);
+ const dailyDelta=rate.dailyDelta;
  assert.ok(dailyDelta===null||dailyDelta>0,"invalid daily counter delta");
  assert.ok(capacityAfter.bytes>capacityBefore.bytes&&capacityAfter.objects>capacityBefore.objects,"missing retained backup objects");
  console.log(JSON.stringify({probe:"storage-recovery-bundle-capacity",scope:"fixture-a/daily",before:capacityBefore,after:capacityAfter,
   retainedAddedBytes:capacityAfter.bytes-capacityBefore.bytes,retainedAddedObjects:capacityAfter.objects-capacityBefore.objects,
-  dailyRequestsDelta:dailyDelta,peakMinuteRequests:sameMinute?capacityAfter.minuteRequests:null,
-  minuteRequestLowerBound:rateLowerBound,minuteRequestUpperBound:rateUpperBound,
+  dailyRequestsDelta:dailyDelta,peakMinuteRequests:rate.peakMinuteRequests,
+  minuteRequestLowerBound:rate.minuteRequestLowerBound,minuteRequestUpperBound:rate.minuteRequestUpperBound,
   peakObjectOccupancy:null,objectOccupancyLowerBound:Math.max(capacityBefore.objects,capacityAfter.objects),
   occupancyBytesLowerBound:Math.max(capacityBefore.bytes,capacityAfter.bytes),productionApproved:false,
-  limitation:"endpoint counter bounds only; transient occupancy and cross-minute exact peak unqualified"}));
+  limitation:"admitted fixed-window counters only; transient occupancy and rejected requests unqualified"}));
  console.log("PASS real Restic init/backup/check/restore, isolation, ranges and immutable retry");
  console.log("PASS local workerd/D1/R2 HTTP canary (emulators, not hosted Cloudflare)");
 }finally{
