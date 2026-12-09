@@ -43,6 +43,7 @@ jobs:
         run: |
           node --check backend/scripts/private-document-local.mjs
           node --check backend/scripts/private-document-removal-fixture.mjs
+          node --check backend/scripts/backup-grant-binding-local.mjs
           node --test backend/scripts/recovery-rate-bounds.test.mjs
       - name: Validate shared TypeScript library
         run: npm install --ignore-scripts --no-audit --no-fund && npm run check
