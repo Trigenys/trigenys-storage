@@ -20,3 +20,7 @@ Local GC ordering probe #37 failed after inserting a hold request with an AFTER 
 
 ## 2026-12-08 — Canary script syntax regression
 PR #38 local integration failed at parse time (duplicate const wrong in a shared try block). Existing Worker typecheck/tests did not cover executable .mjs canaries. Rename the new variable and add early syntax checking of both affected scripts before dependency installation and integration work. CI run 48019684244; correction verified by run 48020424393 at fece1056b0101248f68336b2cbe44229ab5ff2f1; syntax and complete integration PASS. No production impact.
+
+
+## 2026-12-09 — Grant binding canary parse regression (#51)
+CI 48262985260 passed Worker tests and all three recovery profiles but failed before the D1 upgrade rehearsal: the historical row snapshot and receipt timestamp declared the same block-scoped name `before`. Rename the snapshot to `historicalRows` and add the affected executable to the early syntax check. This repeats the class of #38; every changed executable canary must be included in the fast parse gate before expensive integration campaigns. Qualification of the corrected migration rehearsal remains pending. No production impact.
