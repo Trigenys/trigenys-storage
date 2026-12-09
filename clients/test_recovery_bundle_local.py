@@ -89,9 +89,18 @@ def main():
         saved={p:data["sha256"][str(p)] for p in files}
         saved[anchor]=proof["sha256"][str(anchor)]
         for p in saved: p.unlink()
+        # Restore each confirmed snapshot once, then verify every expected file.
+        # Avoid reopening the same repository for every file after the full check.
+        bundle_target=root/"bundle-restored"
+        anchor_target=root/"anchor-restored"
+        for e,env,snapshot,target in [(ea,env_a,data["snapshot"],bundle_target),(eb,env_b,proof["snapshot"],anchor_target)]:
+            target.mkdir(mode=0o700)
+            m.run(e,env,["restore",snapshot,"--target",str(target)],timeout=30)
         for p,want in saved.items():
-            e,env,snapshot=(eb,env_b,proof["snapshot"]) if p==anchor else (ea,env_a,data["snapshot"])
-            restored=m.run(e,env,["dump",snapshot,str(p)],timeout=30)
+            target=anchor_target if p==anchor else bundle_target
+            restored_path=target/p.relative_to(p.anchor)
+            assert restored_path.is_file() and not restored_path.is_symlink()
+            restored=restored_path.read_bytes()
             assert hashlib.sha256(restored).hexdigest()==want
             if p==archive and pg_mode:
                 print(json.dumps({"probe":"storage-postgres-restic-roundtrip","status":"PASS",**restore(restored),"archiveSha256":want,"hostedQualified":False,"productionApproved":False}),flush=True)
