@@ -225,3 +225,32 @@ test("purge is bounded to 100 and resumes remaining expired records",async()=>{
  assert.equal(s.objects.size,0);
  }finally{s.sqlite.close();}
 });
+test("per-tenant secrets: additive, independent, legacy map keeps priority",async()=>{
+ const s=setup();try{
+ const acme="acme-test-only-abcdefghijklmnopqrstuvwxyz";
+ const e=s.env as Env&Record<string,string>;
+ e.TENANTS_JSON=JSON.stringify({
+  "acme-labs":{allowedContentTypes:["image/png"],maxBytes:1024},
+  charts:{allowedContentTypes:["image/png"]},
+  nosecret:{allowedContentTypes:["image/png"]},
+  short:{allowedContentTypes:["image/png"]},
+  leaky:{secret:"inline-secret-abcdefghijklmnopqrstuvwxyz"},
+ });
+ e.TENANT_SECRET_ACME_LABS=acme;
+ e.TENANT_SECRET_CHARTS="intruder-test-only-abcdefghijklmnopqrstuvwxyz";
+ e.TENANT_SECRET_SHORT="tiny";
+ e.TENANT_SECRET_LEAKY="inline-secret-abcdefghijklmnopqrstuvwxyz";
+ await body<Receipt>(await s.upload("r1",png(),"acme-labs",acme),201);
+ assert.equal((await s.upload("r2",png(),"acme-labs",chartsSecret)).status,401);
+ assert.equal((await s.upload("r3",png(),"acme-labs",otherSecret)).status,401);
+ // legacy tenants untouched: the shadowing entry and its secret are ignored
+ assert.equal((await s.upload("r4",png(),"charts","intruder-test-only-abcdefghijklmnopqrstuvwxyz")).status,401);
+ await body<Receipt>(await s.upload("r4",png(),"charts",chartsSecret),201);
+ await body<Receipt>(await s.upload("w1",webp(),"xeption",otherSecret,"image/webp"),201);
+ // missing / short / inline-secret entries never become tenants
+ for(const t of ["nosecret","short","leaky"])assert.equal((await s.upload("r5",png(),t,"inline-secret-abcdefghijklmnopqrstuvwxyz")).status,401,t);
+ // tenant isolation: one tenant's secret cannot issue another tenant's URL
+ assert.equal((await s.issue("r1",undefined,"acme-labs",chartsSecret)).status,401);
+ await body<Signed>(await s.issue("r1",undefined,"acme-labs",acme),200);
+ }finally{s.sqlite.close();}
+});
