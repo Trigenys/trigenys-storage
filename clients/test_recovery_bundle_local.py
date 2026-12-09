@@ -38,18 +38,20 @@ def main():
     transport_b=root/"anchor-transport"
     password_b=put("anchor-encryption",(secrets.token_hex(32)+"\n").encode())
     ea,env_a,_=config("fixture-a",transport_a,password_a)
-    eb,env_b,_=config("fixture-b",transport_b,password_b)
-    print("START anchor fixture init",flush=True)
-    m.run(eb,env_b,["init","--repository-version=2"],timeout=45)
-    print("PASS anchor fixture init",flush=True)
-    pg_mode=os.environ.get('STORAGE_PG_BACKUP_PROBE') in ('isolated-postgres-restic','isolated-postgres-restic-32m')
+    one_shot=os.environ.get('STORAGE_PG_BACKUP_PROBE')=='isolated-postgres-restic-one-shot-32m'
+    if not one_shot:
+        eb,env_b,_=config("fixture-b",transport_b,password_b)
+        print("START anchor fixture init",flush=True)
+        m.run(eb,env_b,["init","--repository-version=2"],timeout=45)
+        print("PASS anchor fixture init",flush=True)
+    pg_mode=os.environ.get('STORAGE_PG_BACKUP_PROBE') in ('isolated-postgres-restic','isolated-postgres-restic-32m','isolated-postgres-restic-one-shot-32m')
     if os.environ.get('GITHUB_ACTIONS')=='true':assert pg_mode,'CI must execute actual PostgreSQL fixture'
     context=fixture(root) if pg_mode else nullcontext((put('recovery-archive.bin',secrets.token_bytes(128*1024)),None,None))
     with context as (archive,foreground,restore):
         document=put("recovery-object.bin",secrets.token_bytes(4096))
         manifest=put("recovery-manifest.json",json.dumps({"schema":1,"archiveSha256":m.file_digest(archive),"objectSha256":m.file_digest(document)},sort_keys=True).encode())
         journal=put("recovery-journal.json",b'{"sequence":2,"fixture":true}')
-        files=[archive,document,manifest,journal]
+        files=[archive] if one_shot else [archive,document,manifest,journal]
         print("START recovery bundle backup and verification",flush=True)
         if pg_mode:
             # Run the real shared client implementation inside a verified user scope.
@@ -69,7 +71,15 @@ def main():
             print(json.dumps({"probe":"storage-logical-backup-overlap","backupMs":duration,"commitsDuringBackupInterval":after-before,"scope":data["scope"],"productionApproved":False}),flush=True)
         else:
             data=m.backup(ea,env_a,files,'recovery-bundle-fixture',full_check=True)
-        assert data["byteRoundTrip"] and data["fullRepositoryCheck"] and len(data["sha256"])==4
+        assert data["byteRoundTrip"] and data["fullRepositoryCheck"] and len(data["sha256"])==len(files)
+        if one_shot:
+            want=data["sha256"][str(archive)]
+            archive.unlink()
+            restored=m.run(ea,env_a,["dump",data["snapshot"],str(archive)],timeout=30)
+            assert hashlib.sha256(restored).hexdigest()==want
+            print(json.dumps({"probe":"storage-insight-single-archive-roundtrip","status":"PASS",**restore(restored),"archiveSha256":want,"hostedQualified":False,"productionApproved":False}),flush=True)
+            print("PASS shared Restic single archive: full check and SQL restore after local deletion",flush=True)
+            return
         print("PASS recovery bundle backup and verification",flush=True)
         # Anchor is bound to the confirmed bundle snapshot, not a new backup of
         # unrelated input. This is a transport test, not a trusted monotonic ledger.
@@ -113,7 +123,9 @@ def scoped_bundle():
     def counters(name):return dict((k,int(v)) for k,v in (line.split() for line in read(name).splitlines()))
     cpu=counters("cpu.stat");mem=counters("memory.events")
     exe,env,_=m.config(root/"fixture-a-bundle-config.json",fixture=True)
-    files=[root/name for name in ("recovery-archive.bin","recovery-object.bin","recovery-manifest.json","recovery-journal.json")]
+    one_shot=os.environ.get("STORAGE_PG_BACKUP_PROBE")=="isolated-postgres-restic-one-shot-32m"
+    names=("recovery-archive.bin",) if one_shot else ("recovery-archive.bin","recovery-object.bin","recovery-manifest.json","recovery-journal.json")
+    files=[root/name for name in names]
     proof=m.backup(exe,env,files,"recovery-bundle-fixture",full_check=True)
     after=counters("cpu.stat");end=counters("memory.events")
     assert end["oom"]==mem["oom"] and end["oom_kill"]==mem["oom_kill"]
