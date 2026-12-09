@@ -92,3 +92,34 @@ test("candidate cutover refuses incomplete inventory, cross-legacy verifier and 
  assert.equal(await resolveCandidateGrant(broken,raw,unmanaged,scope,now),null);
  }finally{sqlite.close();}
 });
+
+
+test("brownfield 0006 to 0007 preserves existing data and creates empty authority",()=>{
+ const sqlite=new DatabaseSync(":memory:");try{
+ const migrations=["0001_media_registry.sql","0002_media_variants.sql","0003_cloudinary_migration_queue.sql","0004_end_user_ownership.sql","0005_private_document.sql","0006_backup_repository.sql"];
+ for(const name of migrations)sqlite.exec(readFileSync(new URL("../migrations/"+name,import.meta.url),"utf8"));
+ sqlite.exec(`INSERT INTO media(id,tenant,folder,object_key,status,visibility,content_type,size_bytes,created_at,variants,owner_subject)
+ VALUES('fixture-media','alpha','images','fixture-media-key','ready','private','image/webp',42,'2026-12-09','{}','fixture-owner');
+ INSERT INTO media_migrations(id,tenant,folder,source_url,media_id,status,attempts) VALUES('fixture-import','alpha','images','https://example.invalid/synthetic','fixture-dest','processing',2);
+ INSERT INTO private_document(app,organization_id,establishment_id,id,object_key,sha256,size_bytes,state,ready_at)
+ VALUES('alpha','fixture-org','fixture-school','fixture-document','fixture-document-key','${"b".repeat(64)}',42,'ready','2026-12-09');
+ INSERT INTO backup_object(tenant,repository,kind,name,object_key,sha256,size_bytes,state)
+ VALUES('alpha','daily','data','fixture-data','fixture-data-key','${"c".repeat(64)}',42,'ready'),
+ ('alpha','daily','snapshots','fixture-snapshot','fixture-snapshot-key','${"d".repeat(64)}',12,'ready'),
+ ('beta','daily','data','fixture-pending','fixture-pending-key','${"e".repeat(64)}',10,'pending'),
+ ('beta','daily','data','fixture-deleting','fixture-deleting-key','${"f".repeat(64)}',20,'deleting'),
+ ('beta','daily','data','fixture-deleted','fixture-deleted-key','${"a".repeat(64)}',30,'deleted');
+ INSERT INTO backup_request_budget VALUES('alpha','daily',29946743,20796,87,126),('beta','daily',29946743,20796,3,7);`);
+ const tables=["media","media_migrations","private_document","backup_object","backup_request_budget"];
+ const snapshot=()=>tables.map(table=>({table,rows:sqlite.prepare("SELECT * FROM "+table+" ORDER BY rowid").all()}));
+ const schemaBefore=sqlite.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+ const before=snapshot();
+ sqlite.exec(readFileSync(new URL("../migrations/0007_backup_grant_lifecycle.sql",import.meta.url),"utf8"));
+ assert.deepEqual(snapshot(),before);
+ const schemaAfter=sqlite.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+ assert.deepEqual(schemaAfter.filter(row=>schemaBefore.some(old=>old.name===row.name)),schemaBefore);
+ assert.equal(sqlite.prepare("SELECT count(*) AS n FROM backup_grant").get()?.n,0);
+ assert.equal(sqlite.prepare("SELECT count(*) AS n FROM backup_grant_audit").get()?.n,0);
+ assert.equal(sqlite.prepare("PRAGMA integrity_check").get()?.integrity_check,"ok");
+ }finally{sqlite.close();}
+});
