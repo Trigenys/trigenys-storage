@@ -267,37 +267,26 @@ try{
   for(const n of [...Object.values(objects),...Object.values(requests)])assert.ok(Number.isSafeInteger(n)&&n>=0,"invalid synthetic capacity counter");
   return {...objects,...requests};
  }
- // Test-only transactional observation, installed in the disposable D1
- // database after repository initialization. No production migration or route.
- await protectionSql("CREATE TABLE fixture_backup_capacity_sample(bytes INTEGER NOT NULL, objects INTEGER NOT NULL, largest INTEGER NOT NULL)");
- await protectionSql("CREATE TABLE fixture_backup_rate_sample(minute INTEGER NOT NULL, requests INTEGER NOT NULL)");
- const capacityInsert="INSERT INTO fixture_backup_capacity_sample SELECT coalesce(sum(size_bytes),0),count(*),coalesce(max(size_bytes),0) FROM backup_object WHERE tenant='fixture-a' AND repository='daily' AND state<>'deleted'";
- await protectionSql(capacityInsert);
- for(const [event,row] of [["INSERT","NEW"],["UPDATE","NEW"],["DELETE","OLD"]]){
-  await protectionSql("CREATE TRIGGER fixture_backup_capacity_"+event.toLowerCase()+" AFTER "+event+" ON backup_object WHEN "+row+".tenant='fixture-a' AND "+row+".repository='daily' BEGIN "+capacityInsert+"; END");
- }
- await protectionSql("INSERT INTO fixture_backup_rate_sample SELECT minute,minute_requests FROM backup_request_budget WHERE tenant='fixture-a' AND repository='daily'");
- for(const event of ["INSERT","UPDATE"]){
-  await protectionSql("CREATE TRIGGER fixture_backup_rate_"+event.toLowerCase()+" AFTER "+event+" ON backup_request_budget WHEN NEW.tenant='fixture-a' AND NEW.repository='daily' BEGIN INSERT INTO fixture_backup_rate_sample VALUES(NEW.minute,NEW.minute_requests); END");
- }
  const capacityBefore=await bundleCapacity();
  console.log("START isolated recovery bundle and independent anchor canary");
  await run("python3",[path.resolve(backend,"../clients/test_recovery_bundle_local.py"),origin,tmp],cleanEnv,180000,"inherit");
  const capacityAfter=await bundleCapacity();
- const [peak]=(await protectionSql("SELECT max(bytes) AS bytes,max(objects) AS objects,max(largest) AS largest,count(*) AS samples FROM fixture_backup_capacity_sample"))[0].results;
- const [ratePeak]=(await protectionSql("SELECT max(requests) AS requests,count(*) AS samples FROM fixture_backup_rate_sample"))[0].results;
- for(const n of [...Object.values(peak),...Object.values(ratePeak)])assert.ok(Number.isSafeInteger(n)&&n>0,"invalid peak sample");
- assert.ok(peak.samples>1&&ratePeak.samples>1,"missing transactional samples");
- assert.ok(peak.bytes>=capacityAfter.bytes&&peak.objects>=capacityAfter.objects&&peak.largest>=capacityAfter.largestObjectBytes,"peak below final usage");
- assert.ok(ratePeak.requests>=capacityAfter.minuteRequests,"peak below final rate counter");
  const dailyDelta=capacityBefore.day===capacityAfter.day?capacityAfter.dailyRequests-capacityBefore.dailyRequests:null;
+ // Bounds from the existing non-invasive counter snapshots, not extra writes.
+ const sameMinute=capacityBefore.minute===capacityAfter.minute;
+ const rateLowerBound=Math.max(capacityBefore.minuteRequests,capacityAfter.minuteRequests);
+ const rateUpperBound=sameMinute?capacityAfter.minuteRequests:
+  dailyDelta===null?null:capacityBefore.minuteRequests+dailyDelta;
+ assert.ok(rateUpperBound===null||rateUpperBound>=rateLowerBound,"inconsistent minute bounds");
  assert.ok(dailyDelta===null||dailyDelta>0,"invalid daily counter delta");
  assert.ok(capacityAfter.bytes>capacityBefore.bytes&&capacityAfter.objects>capacityBefore.objects,"missing retained backup objects");
  console.log(JSON.stringify({probe:"storage-recovery-bundle-capacity",scope:"fixture-a/daily",before:capacityBefore,after:capacityAfter,
   retainedAddedBytes:capacityAfter.bytes-capacityBefore.bytes,retainedAddedObjects:capacityAfter.objects-capacityBefore.objects,
-  dailyRequestsDelta:dailyDelta,peakMinuteRequests:ratePeak.requests,peakObjectOccupancy:peak.objects,peakBytes:peak.bytes,peakLargestObjectBytes:peak.largest,
-  occupancySamples:peak.samples,rateSamples:ratePeak.samples,productionApproved:false,
-  limitation:"whole synthetic bundle and verification; transactional registry peaks, not physical R2 or Insight production capacity"}));
+  dailyRequestsDelta:dailyDelta,peakMinuteRequests:sameMinute?capacityAfter.minuteRequests:null,
+  minuteRequestLowerBound:rateLowerBound,minuteRequestUpperBound:rateUpperBound,
+  peakObjectOccupancy:null,objectOccupancyLowerBound:Math.max(capacityBefore.objects,capacityAfter.objects),
+  occupancyBytesLowerBound:Math.max(capacityBefore.bytes,capacityAfter.bytes),productionApproved:false,
+  limitation:"endpoint counter bounds only; transient occupancy and cross-minute exact peak unqualified"}));
  console.log("PASS real Restic init/backup/check/restore, isolation, ranges and immutable retry");
  console.log("PASS local workerd/D1/R2 HTTP canary (emulators, not hosted Cloudflare)");
 }finally{
