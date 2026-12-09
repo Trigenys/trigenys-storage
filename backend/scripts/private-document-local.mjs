@@ -272,12 +272,21 @@ try{
  await run("python3",[path.resolve(backend,"../clients/test_recovery_bundle_local.py"),origin,tmp],cleanEnv,180000,"inherit");
  const capacityAfter=await bundleCapacity();
  const dailyDelta=capacityBefore.day===capacityAfter.day?capacityAfter.dailyRequests-capacityBefore.dailyRequests:null;
+ // Bounds from the existing non-invasive counter snapshots, not extra writes.
+ const sameMinute=capacityBefore.minute===capacityAfter.minute;
+ const rateLowerBound=Math.max(capacityBefore.minuteRequests,capacityAfter.minuteRequests);
+ const rateUpperBound=sameMinute?capacityAfter.minuteRequests:
+  dailyDelta===null?null:capacityBefore.minuteRequests+dailyDelta;
+ assert.ok(rateUpperBound===null||rateUpperBound>=rateLowerBound,"inconsistent minute bounds");
  assert.ok(dailyDelta===null||dailyDelta>0,"invalid daily counter delta");
  assert.ok(capacityAfter.bytes>capacityBefore.bytes&&capacityAfter.objects>capacityBefore.objects,"missing retained backup objects");
  console.log(JSON.stringify({probe:"storage-recovery-bundle-capacity",scope:"fixture-a/daily",before:capacityBefore,after:capacityAfter,
   retainedAddedBytes:capacityAfter.bytes-capacityBefore.bytes,retainedAddedObjects:capacityAfter.objects-capacityBefore.objects,
-  dailyRequestsDelta:dailyDelta,peakMinuteRequests:null,peakObjectOccupancy:null,productionApproved:false,
-  limitation:"whole synthetic bundle and verification; net retained usage only, not peak or Insight capacity"}));
+  dailyRequestsDelta:dailyDelta,peakMinuteRequests:sameMinute?capacityAfter.minuteRequests:null,
+  minuteRequestLowerBound:rateLowerBound,minuteRequestUpperBound:rateUpperBound,
+  peakObjectOccupancy:null,objectOccupancyLowerBound:Math.max(capacityBefore.objects,capacityAfter.objects),
+  occupancyBytesLowerBound:Math.max(capacityBefore.bytes,capacityAfter.bytes),productionApproved:false,
+  limitation:"endpoint counter bounds only; transient occupancy and cross-minute exact peak unqualified"}));
  console.log("PASS real Restic init/backup/check/restore, isolation, ranges and immutable retry");
  console.log("PASS local workerd/D1/R2 HTTP canary (emulators, not hosted Cloudflare)");
 }finally{
