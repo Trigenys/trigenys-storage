@@ -24,3 +24,7 @@ PR #38 local integration failed at parse time (duplicate const wrong in a shared
 
 ## 2026-12-09 — Grant binding canary parse regression (#51)
 CI 48262985260 passed Worker tests and all three recovery profiles but failed before the D1 upgrade rehearsal: the historical row snapshot and receipt timestamp declared the same block-scoped name `before`. Rename the snapshot to `historicalRows` and add the affected executable to the early syntax check. This repeats the class of #38; every changed executable canary must be included in the fast parse gate before expensive integration campaigns. Qualification of the corrected migration rehearsal remains pending. No production impact.
+
+
+## 2026-12-09 — Cross-store expiry and late writes (private images)
+Design review identified a near miss: D1 expiry and R2 deletion cannot atomically fence a Worker invocation that was already writing. A late R2 write followed by abrupt termination could leave a binary after the registry row was purged. Use immutable per-generation keys, conditional creation, post-write registry recheck and compensation; additionally scan only the dedicated private-image namespace in bounded pages with a durable cursor and an age grace. Delete an orphan only after a successful D1 lookup confirms absence; never interpret a failed lookup as absence. Add synthetic late-orphan, cursor and foreign-prefix regression tests. No production impact; qualification pending.

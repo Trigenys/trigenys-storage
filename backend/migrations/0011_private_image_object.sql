@@ -13,3 +13,9 @@ CREATE TABLE private_image_object (
  PRIMARY KEY(tenant,idempotency_key)
 ) STRICT;
 CREATE INDEX private_image_expiry ON private_image_object(expires_at,media_id);
+-- Durable bounded reconciliation cursor; only the private image prefix is scanned.
+CREATE TABLE private_image_sweep (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ cursor TEXT NOT NULL
+) STRICT;
+INSERT INTO private_image_sweep(singleton,cursor) VALUES(1,'');

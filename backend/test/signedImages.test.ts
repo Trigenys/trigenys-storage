@@ -3,7 +3,7 @@ import {test} from "node:test";
 import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
 import worker,{verifyToken,type Env} from "../src/worker.ts";
-import {purgeExpiredImages} from "../src/signedImages.ts";
+import {purgeExpiredImages,sweepPrivateImageOrphans} from "../src/signedImages.ts";
 
 const origin="https://storage.example.test";
 const chartsSecret="charts-test-only-abcdefghijklmnopqrstuvwxyz";
@@ -184,5 +184,44 @@ test("invalid TTL and malformed signed query fail closed",async()=>{
  await error(await s.get(u.url.replace(/sig=[^&]+/,"sig=bad")),403,"INVALID_SIGNATURE");
  const noSecret=await worker.fetch(new Request(origin+"/v1/tenants/charts/objects/report-1/signed-url",{method:"POST"}),s.env);
  await error(noSecret,401,"UNAUTHORIZED");
+ }finally{s.sqlite.close();}
+});
+
+test("bounded orphan reconciliation resumes its cursor and never deletes registered or foreign objects",async()=>{
+ const s=setup();try{
+ const r=await body<Receipt>(await s.upload(),201);
+ const valid="private-images/v1/charts/"+r.mediaId;
+ const orphan="private-images/v1/charts/00000000-0000-4000-8000-000000000001";
+ const foreign="tenants/charts/products/old.webp";
+ const young="private-images/v1/charts/00000000-0000-4000-8000-000000000002";
+ for(const k of [orphan,foreign,young])s.objects.set(k,png().buffer as ArrayBuffer);
+ const at=Math.floor(Date.now()/1000);
+ // Deterministic two pages; include a foreign key as adversarial provider response.
+ s.env.MEDIA_BUCKET.list=async(options)=>{
+  assert.equal(options.prefix,"private-images/v1/");assert.equal(options.limit,100);
+  if(!options.cursor)return {objects:[{key:orphan,uploaded:new Date((at-4000)*1000)},{key:valid,uploaded:new Date((at-4000)*1000)}],truncated:true,cursor:"next"};
+  assert.equal(options.cursor,"next");
+  return {objects:[{key:foreign,uploaded:new Date((at-4000)*1000)},{key:young,uploaded:new Date(at*1000)}],truncated:false};
+ };
+ assert.deepEqual(await sweepPrivateImageOrphans(s.env,at),{deleted:1,failed:0,scanned:2});
+ assert.equal(s.sqlite.prepare("SELECT cursor FROM private_image_sweep").get()?.cursor,"next");
+ assert.deepEqual(await sweepPrivateImageOrphans(s.env,at),{deleted:0,failed:0,scanned:2});
+ assert.equal(s.sqlite.prepare("SELECT cursor FROM private_image_sweep").get()?.cursor,"");
+ assert.equal(s.objects.has(orphan),false);
+ for(const key of [valid,foreign,young])assert.equal(s.objects.has(key),true);
+ }finally{s.sqlite.close();}
+});
+test("purge is bounded to 100 and resumes remaining expired records",async()=>{
+ const s=setup();try{
+ const add=s.sqlite.prepare("INSERT INTO private_image_object VALUES('charts',?,?,?,?,?,8,'ready',1,2)");
+ for(let i=0;i<101;i++){
+  const id="00000000-0000-4000-8000-"+String(i).padStart(12,"0");
+  const key="private-images/v1/charts/"+id;
+  add.run("key-"+i,id,key,"image/png","a".repeat(64));
+  s.objects.set(key,png().buffer as ArrayBuffer);
+ }
+ assert.deepEqual(await purgeExpiredImages(s.env,3),{deleted:100,failed:0});
+ assert.deepEqual(await purgeExpiredImages(s.env,3),{deleted:1,failed:0});
+ assert.equal(s.objects.size,0);
  }finally{s.sqlite.close();}
 });

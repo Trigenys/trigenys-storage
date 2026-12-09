@@ -189,3 +189,20 @@ test("END_USER_TENANTS_JSON adds Firebase tenants without secrets and cannot ove
   assert.equal((await authorize(env, { "x-tenant-secret": "public-secret-abcdefghijklmnopqrstuvwxyz" }, "leaky")).status, 401);
   assert.equal((await authorize(env, { authorization: "Bearer " + await idToken("u1") }, "plain")).status, 401);
 });
+
+test("private image migration preserves Firebase ownership, moderator read and server-only boundary",async()=>{
+ const {env}=setup({migrations:[...ALL_MIGRATIONS,"0011_private_image_object.sql"]});
+ roles.set("mod1","moderateur");
+ const id=await uploadAs(env,"author1");
+ assert.equal((await call(env,"/v1/media/loveink/"+id)).status,404);
+ for(const sub of ["author1","mod1"]){
+  const read=await call(env,"/v1/media/loveink/"+id,{headers:{authorization:"Bearer "+await idToken(sub)}});
+  assert.equal(read.status,200);assert.equal(read.headers.get("cache-control"),"private, no-store");
+ }
+ const token=await idToken("author1");
+ const put=await call(env,"/v1/tenants/loveink/objects/report",{method:"PUT",headers:{authorization:"Bearer "+token,"content-type":"image/webp"},body:webp()});
+ assert.equal(put.status,401);
+ const signed=await call(env,"/v1/tenants/loveink/objects/report/signed-url",{method:"POST",headers:{authorization:"Bearer "+token}});
+ assert.equal(signed.status,401);
+ assert.equal((await call(env,"/v1/media/loveink/"+id,{method:"DELETE",headers:{authorization:"Bearer "+token}})).status,204);
+});

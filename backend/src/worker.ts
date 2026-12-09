@@ -1,4 +1,4 @@
-import { signedImages, purgeExpiredImages } from "./signedImages.ts";
+import { signedImages, purgeExpiredImages, sweepPrivateImageOrphans } from "./signedImages.ts";
 import { backupRepositories } from "./backupRepositories.ts";
 import { privateDocuments } from "./privateDocuments.ts";
 import { runMigrationBatch } from "./migration.ts";
@@ -14,6 +14,7 @@ export interface BucketBinding {
   put(key: string, body: ArrayBuffer, options?: { httpMetadata?: { contentType: string }; onlyIf?: { etagDoesNotMatch: string }; sha256?: string }): Promise<unknown>;
   get(key: string): Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string }; size?: number } | null>;
   delete(key: string): Promise<void>;
+  list?(options: { prefix: string; limit: number; cursor?: string }): Promise<{ objects: { key: string; uploaded: Date }[]; truncated: boolean; cursor?: string }>;
 }
 export interface Env {
   MEDIA_BUCKET: BucketBinding;
@@ -355,11 +356,13 @@ async function serve(env: Env, key: string, tenant: string, id: string, cacheCon
 }
 export default {
   async scheduled(_event: unknown, env: Env): Promise<void> {
-    const result = await runMigrationBatch(env);
-    // Numeric summary only; never log source URLs, tenants' secrets or URLs.
-    console.log('Storage migration', JSON.stringify(result));
+    // Numeric summaries only; never log source URLs, credentials or capabilities.
     const purge = await purgeExpiredImages(env);
     console.log("Private image expiry", JSON.stringify(purge));
+    const sweep = await sweepPrivateImageOrphans(env);
+    console.log("Private image reconciliation", JSON.stringify(sweep));
+    const result = await runMigrationBatch(env);
+    console.log('Storage migration', JSON.stringify(result));
   },
   async fetch(request: Request,env: Env): Promise<Response> {
     const url = new URL(request.url);

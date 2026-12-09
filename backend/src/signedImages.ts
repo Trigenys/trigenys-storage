@@ -5,9 +5,11 @@ const DEFAULT_OBJECT_TTL = 691200;
 const DEFAULT_SIGNED_TTL = 604800;
 const MAX_TTL = 30 * 86400;
 const PENDING_GRACE = 3600;
+const PREFIX = "private-images/v1/";
 const PURGE_LIMIT = 100;
 const TENANT = "[a-z][a-z0-9-]{1,39}";
 const ID = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+const OBJECT_PATH = new RegExp("^"+PREFIX+"("+TENANT+")/("+ID+")$");
 const WRITE = new RegExp("^/v1/tenants/("+TENANT+")/objects/([A-Za-z0-9._:-]{1,128})(/signed-url)?$");
 const READ = new RegExp("^/v1/private/("+TENANT+")/("+ID+")$");
 const PNG = [0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a];
@@ -33,8 +35,8 @@ const mime = (value:unknown):value is Mime => value==="image/png" || value==="im
 const positive = (value:unknown):value is number => typeof value==="number" && Number.isSafeInteger(value) && value>0;
 function policy(c:Config):Policy|null {
  const types = c.allowedContentTypes === undefined ? ["image/webp"] as Mime[] : c.allowedContentTypes;
- const objectTtl = c.objectTtlSeconds ?? DEFAULT_OBJECT_TTL;
- const signedTtl = c.signedUrlTtlSeconds ?? DEFAULT_SIGNED_TTL;
+ const objectTtl = c.objectTtlSeconds === undefined ? DEFAULT_OBJECT_TTL : c.objectTtlSeconds;
+ const signedTtl = c.signedUrlTtlSeconds === undefined ? DEFAULT_SIGNED_TTL : c.signedUrlTtlSeconds;
  if (!Array.isArray(types) || types.length===0 || !types.every(mime) ||
    !positive(objectTtl) || objectTtl>MAX_TTL || !positive(signedTtl) || signedTtl>MAX_TTL ||
    (c.maxBytes!==undefined && !positive(c.maxBytes))) return null;
@@ -42,7 +44,7 @@ function policy(c:Config):Policy|null {
 }
 const byKey = (env:Env,tenant:string,key:string) => env.DB.prepare("SELECT * FROM private_image_object WHERE tenant=? AND idempotency_key=?").bind(tenant,key).first<Row>();
 const byId = (env:Env,tenant:string,id:string) => env.DB.prepare("SELECT * FROM private_image_object WHERE tenant=? AND media_id=?").bind(tenant,id).first<Row>();
-const objectKey = (tenant:string,id:string) => "private-images/v1/"+tenant+"/"+id;
+const objectKey = (tenant:string,id:string) => PREFIX+tenant+"/"+id;
 const live = (row:Row|null):row is Row => !!row && row.expires_at>now();
 const ready = (row:Row|null):row is Row => live(row) && row.state==="ready";
 async function digest(bytes:ArrayBuffer):Promise<string> {
@@ -166,5 +168,46 @@ export async function purgeExpiredImages(env:Env,at=now()):Promise<{deleted:numb
    result.deleted+=deleted.meta?.changes??0;
   }catch{result.failed++;}
  }
+ return result;
+}
+
+// Recovery for an invocation terminated after a late R2 write. A generation
+// ID is allocated in D1 before any R2 write and never reused. Therefore an aged
+// object in this exclusive namespace with no matching D1 row is an orphan.
+// The cursor is persisted across ticks; a full pass restarts at the beginning.
+// A D1 lookup failure is not absence and never authorizes deletion.
+export async function sweepPrivateImageOrphans(env:Env,at=now()):Promise<{deleted:number;failed:number;scanned:number}> {
+ const result={deleted:0,failed:0,scanned:0};
+ if(!env.MEDIA_BUCKET.list)return result; // legacy test adapters; real R2 supports list.
+ let cursor:string;
+ try{
+  const checkpoint=await env.DB.prepare("SELECT cursor FROM private_image_sweep WHERE singleton=1").first<{cursor:string}>();
+  if(!checkpoint)throw Error("Missing sweep checkpoint");
+  cursor=checkpoint.cursor;
+ }catch{result.failed++;return result;}
+ const advance=async(next:string)=>env.DB.prepare("UPDATE private_image_sweep SET cursor=? WHERE singleton=1 AND cursor=?").bind(next,cursor).run();
+ let page:Awaited<ReturnType<NonNullable<Env["MEDIA_BUCKET"]["list"]>>>;
+ try{
+  page=await env.MEDIA_BUCKET.list({prefix:PREFIX,limit:PURGE_LIMIT,...(cursor?{cursor}:{})});
+  if(page.truncated&&!page.cursor)throw Error("Missing continuation");
+ }catch{
+  result.failed++;
+  // A stale provider cursor must not wedge the scan indefinitely.
+  if(cursor)try{await advance("");}catch{result.failed++;}
+  return result;
+ }
+ for(const object of page.objects.slice(0,PURGE_LIMIT)){
+  result.scanned++;
+  const match=OBJECT_PATH.exec(object.key);
+  if(!match||!Number.isFinite(object.uploaded.getTime())||object.uploaded.getTime()>(at-PENDING_GRACE)*1000)continue;
+  try{
+   if(await byId(env,match[1],match[2]))continue;
+   await env.MEDIA_BUCKET.delete(object.key);
+   result.deleted++;
+  }catch{result.failed++;}
+ }
+ // Failed candidates are revisited on the next full pass rather than starving
+ // unrelated keys. Concurrent ticks may repeat a deletion; R2 delete is idempotent.
+ try{await advance(page.truncated?page.cursor!:"");}catch{result.failed++;}
  return result;
 }
