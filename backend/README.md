@@ -44,7 +44,7 @@ Important: the secret is **not** a public application key. Xeption's Supabase Ed
 
 Error envelope: \`{"error":"MACHINE_READABLE_CODE"}\`, with 4xx for rejected client input/credentials and 503 for storage failures. Requesting the media endpoint returns relative URLs; convert them to absolute URLs using the **configured public Worker origin** at the trusted app boundary.
 
-**Scope:** this preceding trusted-backend flow supports public WebP images. The separate Firebase end-user flow below implements private WebP ownership, authenticated owner/moderator reads, moderation and deletion in source; this is not a generic private document API. PDF/video uploads and trusted-backend private reads with application-defined authorization are not supported by the inspected Worker. Full quota enforcement and production migration completion remain unverified. Do not represent source capabilities as deployed without evidence.
+**Scope:** this preceding trusted-backend flow supports public WebP images. The separate Firebase end-user flow below implements private WebP ownership, authenticated owner/moderator reads, moderation and deletion in source; this is not a generic private document API. Arbitrary PDF/video uploads are not supported by the legacy media flow. The isolated server-only private image API below adds signed reads; the separate private document candidate has its own contract. Full quota enforcement and production migration completion remain unverified. Do not represent source capabilities as deployed without evidence.
 
 ## Existing Xeption media
 
@@ -120,3 +120,42 @@ Firebase tenants hold no secret, so they can also be declared in the non-secret 
 
 ## Private generated PDF API — candidate
 See [ST-02 private document contract](docs/private-documents-v1.md). Separate server-only opt-in route and additive migration 0005; the earlier trusted-backend public WebP and Firebase contracts remain unchanged. Not deployed/validated; arbitrary user uploads, deletion and quota enforcement remain outside this increment.
+
+
+## Tenant-scoped private generated images
+
+Additive candidate: migration `0011_private_image_object.sql` creates a separate registry with epoch-second `expires_at`; 0005 is already allocated to private documents and 0006–0010 are in use. No changes to legacy media rows, Firebase auth, WebP upload intents (180 seconds), variants or immutable public delivery. Private objects never appear in `/v1/media`. R2 remains private.
+
+Trusted backend only; no browser upload token or CORS. Authenticate PUT and signed-URL issuance with the existing server-only `X-Tenant-Secret` from `TENANT_CONFIG_JSON`. Example configuration shape (not a credential):
+
+```json
+{
+  "charts": {
+    "secret": "<server-only secret provisioned separately>",
+    "maxBytes": 2097152,
+    "allowedContentTypes": ["image/png"],
+    "objectTtlSeconds": 691200,
+    "signedUrlTtlSeconds": 604800
+  }
+}
+```
+
+- `allowedContentTypes` defaults to `["image/webp"]` for the new route; supported types WebP and PNG. Signature/envelope checks are not a full decoder or sanitizer. Existing browser routes remain WebP-only.
+- `maxBytes` is capped at 8 MiB. Object TTL defaults to 8 days; signed TTL defaults to 7 days, both positive integer seconds, at most 30 days. Requested signed TTL is clamped to the configured maximum and remaining object lifetime. TTL policy does not extend an existing object.
+- `PUT /v1/tenants/{tenant}/objects/{key}`: raw binary, allowed Content-Type, caller key matching `[A-Za-z0-9._:-]{1,128}` (dot path segments reserved). First successful commit 201; identical replay 200 with `duplicate:true`; different digest or MIME 409 `IDEMPOTENCY_CONFLICT`. Response contains `mediaId,key,createdAt,expiresAt` (UTC ISO timestamps). Concurrent pending retries use conditional R2 creation and SHA-256 integrity verification. Expired keys cannot be revived before purge; after purge they may create a new generation with a new media ID. No raw caller keys in R2 paths.
+- `POST /v1/tenants/{tenant}/objects/{key}/signed-url`: optional JSON `{"ttlSeconds":604800}`; returns `{"url","expiresAt"}` with relative URL, resolved against the configured Worker origin by the trusted client. Reissue while ready and live. Do not log or persist bearer URLs in analytics.
+- `GET /v1/private/{tenant}/{mediaId}?exp=<epoch>&sig=<base64url HMAC-SHA256>`: signed message `tenant.mediaId.exp`; invalid/expired signature 403 `INVALID_SIGNATURE`, absent/expired object 404. Content-Type from registry, private no-store, nosniff, no-referrer. An issued URL is a bearer capability until expiry; downloaded bytes cannot be revoked.
+
+```bash
+# Use a configured origin and an environment-injected credential; do not enable shell tracing.
+curl --fail-with-body -X PUT "$STORAGE_ORIGIN/v1/tenants/charts/objects/report-001" \
+  -H "X-Tenant-Secret: $CHARTS_TENANT_SECRET" -H "Content-Type: image/png" --data-binary @chart.png
+curl --fail-with-body -X POST "$STORAGE_ORIGIN/v1/tenants/charts/objects/report-001/signed-url" \
+  -H "X-Tenant-Secret: $CHARTS_TENANT_SECRET" -H "Content-Type: application/json" -d '{"ttlSeconds":604800}'
+```
+
+**Expiry:** reuse the scheduled handler with a 15-minute cron rather than R2 lifecycle alone, because both the registry and binary must converge. Up to 100 expired records per invocation, R2 deletion before D1 deletion, retry on failures. Expired pending writes have a one-hour cleanup grace to reduce late-writer races; reads deny expiry immediately. D1 and R2 are not a distributed transaction: a process terminated after an extremely late R2 write and before compensation may leave an orphan; monitor and reconcile the isolated prefix before general availability. The existing migration runner is still opt-in.
+
+**Public cache limit:** never put sensitive charts on public immutable routes, where edge/browser copies can outlive registry changes. Private responses bypass cache by policy. Production config disables invocation logs and traces because URLs include bearer signatures; console summaries are counts only. Review any external request logging, Logpush/tail consumers and cache rules before cutover.
+
+**Rollout (human approval required):** apply migration 0011 in sequence after reviewing schema and migration state, provision/merge tenant configuration without replacing existing tenants, verify signing secret, deploy reviewed config and confirm scheduled trigger; use synthetic private smoke tests and public/Firebase regression checks. Rollback by disabling new client traffic and retaining the additive registry and existing resources; stop issuing signed URLs, allow existing URLs to expire or remove affected objects through a reviewed procedure. No remote migration, deployment or secret change is part of this source change.

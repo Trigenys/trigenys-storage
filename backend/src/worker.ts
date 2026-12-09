@@ -1,3 +1,4 @@
+import { signedImages, purgeExpiredImages } from "./signedImages.ts";
 import { backupRepositories } from "./backupRepositories.ts";
 import { privateDocuments } from "./privateDocuments.ts";
 import { runMigrationBatch } from "./migration.ts";
@@ -33,6 +34,9 @@ export interface Env {
 }
 type Tenant = {
   secret?: string; allowedOrigins?: string[]; maxBytes?: number;
+  allowedContentTypes?: ("image/webp" | "image/png")[];
+  objectTtlSeconds?: number;
+  signedUrlTtlSeconds?: number;
   /** End-user auth for tenants without a trusted backend (see firebaseAuth.ts). */
   auth?: FirebaseAuthConfig;
   /** Visibility of end-user uploads. "private" keeps media hidden until a moderator publishes it. */
@@ -354,9 +358,14 @@ export default {
     const result = await runMigrationBatch(env);
     // Numeric summary only; never log source URLs, tenants' secrets or URLs.
     console.log('Storage migration', JSON.stringify(result));
+    const purge = await purgeExpiredImages(env);
+    console.log("Private image expiry", JSON.stringify(purge));
   },
   async fetch(request: Request,env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/v1/tenants/") || url.pathname.startsWith("/v1/private/")) {
+      return signedImages(request, env, { tenantMap: parseTenantMap(env.TENANT_CONFIG_JSON), equalSecrets, hmac, readLimited, isWebP });
+    }
     if (url.pathname.startsWith("/v1/backup-repositories/")) return backupRepositories(request,env,equalSecrets);
     if (url.pathname.startsWith("/v1/private-documents/")) return privateDocuments(request,env,{equalSecrets});
     if (request.method === "OPTIONS" && (url.pathname.startsWith("/v1/uploads/") || url.pathname.startsWith("/v1/media/"))) {
