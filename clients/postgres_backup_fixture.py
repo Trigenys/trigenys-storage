@@ -45,7 +45,7 @@ def fixture(root):
           CREATE TABLE concurrent_event(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, amount integer NOT NULL CHECK(amount=1000));""")
         def oracle(db):
             return sql("""SELECT count(*)||':'||sum(amount)||':'||encode(sha256(convert_to(string_agg(id::text||':'||amount::text||':'||payload,',' ORDER BY id),'UTF8')),'hex') FROM ledger;""",db)
-        large=os.environ.get("STORAGE_PG_BACKUP_PROBE")=="isolated-postgres-restic-32m"
+        large=os.environ.get("STORAGE_PG_BACKUP_PROBE") in ("isolated-postgres-restic-32m","isolated-postgres-restic-one-shot-32m")
         if large:
             sql("""CREATE TABLE synthetic_payload(id integer PRIMARY KEY,payload bytea NOT NULL CHECK(octet_length(payload)=4096));
               INSERT INTO synthetic_payload SELECT i,decode(string_agg(md5(i::text||':'||j::text),'' ORDER BY j),'hex')

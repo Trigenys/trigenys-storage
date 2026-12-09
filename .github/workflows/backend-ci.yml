@@ -70,6 +70,13 @@ jobs:
         env:
           STORAGE_PG_BACKUP_PROBE: isolated-postgres-restic-32m
         run: node scripts/private-document-local.mjs
+      - name: Isolated Insight single-archive 32 MiB recovery canary
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        timeout-minutes: 8
+        working-directory: backend
+        env:
+          STORAGE_PG_BACKUP_PROBE: isolated-postgres-restic-one-shot-32m
+        run: node scripts/private-document-local.mjs
       - name: Isolated private grant service-binding canary
         timeout-minutes: 2
         working-directory: backend
