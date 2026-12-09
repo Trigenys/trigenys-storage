@@ -45,12 +45,21 @@ def fixture(root):
           CREATE TABLE concurrent_event(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, amount integer NOT NULL CHECK(amount=1000));""")
         def oracle(db):
             return sql("""SELECT count(*)||':'||sum(amount)||':'||encode(sha256(convert_to(string_agg(id::text||':'||amount::text||':'||payload,',' ORDER BY id),'UTF8')),'hex') FROM ledger;""",db)
+        large=os.environ.get("STORAGE_PG_BACKUP_PROBE")=="isolated-postgres-restic-32m"
+        if large:
+            sql("""CREATE TABLE synthetic_payload(id integer PRIMARY KEY,payload bytea NOT NULL CHECK(octet_length(payload)=4096));
+              INSERT INTO synthetic_payload SELECT i,decode(string_agg(md5(i::text||':'||j::text),'' ORDER BY j),'hex')
+              FROM generate_series(1,8192) i CROSS JOIN generate_series(1,256) j GROUP BY i;""")
+        def payload_oracle(db):
+            return sql("""SELECT count(*)||':'||sum(octet_length(payload))||':'||encode(sha256(convert_to(string_agg(encode(sha256(payload),'hex'),'' ORDER BY id),'UTF8')),'hex') FROM synthetic_payload""",db)
+        payload_expected=payload_oracle(DB) if large else None
+        if large:assert payload_expected.startswith("8192:33554432:")
         expected=oracle(DB)
         archive=root/"recovery-archive.bin"
         start=time.monotonic()
         dump=docker("exec",name,"pg_dump","-U","postgres","-Fc","--lock-wait-timeout=2s",DB)
         dump_ms=round((time.monotonic()-start)*1000,3)
-        assert dump.startswith(b"PGDMP") and 0<len(dump)<8*1024*1024
+        assert dump.startswith(b"PGDMP") and 0<len(dump)<(64 if large else 8)*1024*1024
         with archive.open("xb") as f:
             os.fchmod(f.fileno(),0o600);f.write(dump);f.flush();os.fsync(f.fileno())
         def count():return int(sql("SELECT count(*) FROM concurrent_event"))
@@ -79,9 +88,10 @@ def fixture(root):
             docker("exec","-i",name,"pg_restore","-U","postgres","--exit-on-error","-d",TARGET,data=data)
             elapsed=round((time.monotonic()-start)*1000,3)
             assert oracle(TARGET)==expected and oracle(DB)==expected
+            if large:assert payload_oracle(TARGET)==payload_expected==payload_oracle(DB)
             assert sql("SELECT count(*) FROM concurrent_event",TARGET)=="0"
             assert count()>=100,"source post-snapshot writes missing"
-            return {"rows":10000,"restoredConcurrentRows":0,"sourceConcurrentRows":count(),"dumpBytes":len(data),"dumpMs":dump_ms,"restoreMs":elapsed,"sourceUnchanged":True}
+            return {"profile":"32m" if large else "baseline","syntheticPayloadBytes":33554432 if large else 0,"postgresMajor":16,"rows":10000,"restoredConcurrentRows":0,"sourceConcurrentRows":count(),"dumpBytes":len(data),"dumpMs":dump_ms,"restoreMs":elapsed,"sourceUnchanged":True}
         yield archive,foreground,restore
     finally:
         if created:docker("rm","-f",name)

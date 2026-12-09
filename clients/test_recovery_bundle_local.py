@@ -42,7 +42,7 @@ def main():
     print("START anchor fixture init",flush=True)
     m.run(eb,env_b,["init","--repository-version=2"],timeout=45)
     print("PASS anchor fixture init",flush=True)
-    pg_mode=os.environ.get('STORAGE_PG_BACKUP_PROBE')=='isolated-postgres-restic'
+    pg_mode=os.environ.get('STORAGE_PG_BACKUP_PROBE') in ('isolated-postgres-restic','isolated-postgres-restic-32m')
     if os.environ.get('GITHUB_ACTIONS')=='true':assert pg_mode,'CI must execute actual PostgreSQL fixture'
     context=fixture(root) if pg_mode else nullcontext((put('recovery-archive.bin',secrets.token_bytes(128*1024)),None,None))
     with context as (archive,foreground,restore):
