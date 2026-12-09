@@ -2,8 +2,9 @@
 // entrypoint + disposable consumer; not AppFactory production or live grants.
 // No provider tokens, remote bindings, deployment, or credential fixtures.
 import assert from "node:assert/strict";
-import {spawn} from "node:child_process";
-import {mkdtemp,writeFile,rm} from "node:fs/promises";
+import {spawn,execFile} from "node:child_process";
+import {promisify} from "node:util";
+import {mkdtemp,writeFile,rm,mkdir,copyFile} from "node:fs/promises";
 import {createServer} from "node:net";
 import {fileURLToPath} from "node:url";
 import path from "node:path";
@@ -14,6 +15,8 @@ const tmp=await mkdtemp(path.join(backend,".binding-canary-"));
 const wrangler=path.join(backend,"node_modules",".bin","wrangler");
 const storageConfig=path.join(tmp,"storage.json"),consumerConfig=path.join(tmp,"consumer.json");
 const consumer=path.join(tmp,"consumer.mjs");
+const migrationsDir=path.join(tmp,"migrations"),persist=path.join(tmp,"state");
+const execute=promisify(execFile);
 const env={CI:"true",WRANGLER_SEND_METRICS:"false"};
 for(const k of ["PATH","HOME","USERPROFILE","SYSTEMROOT","TEMP","TMP","TMPDIR","LANG","LC_ALL"])
  if(process.env[k])env[k]=process.env[k];
@@ -31,10 +34,48 @@ try{
  await writeFile(storageConfig,JSON.stringify({
   name:"storage-binding-fixture",main:path.join(backend,"src","backup-grant-entrypoint.mjs"),
   compatibility_date:"2026-10-01",workers_dev:false,
-  d1_databases:[{binding:"DB",database_name:"storage-binding-fixture",database_id:"00000000-0000-4000-8000-000000000002"}],
+  d1_databases:[{binding:"DB",database_name:"storage-binding-fixture",database_id:"00000000-0000-4000-8000-000000000002",migrations_dir:migrationsDir}],
   r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"storage-binding-fixture"}],
   triggers:{crons:[]}
  }),{mode:0o600});
+ // Reuse the canonical SQL and shared synthetic seed in actual local D1.
+ // Stage the historical journal, then expose only migration 0007.
+ const oldMigrations=["0001_media_registry.sql","0002_media_variants.sql","0003_cloudinary_migration_queue.sql","0004_end_user_ownership.sql","0005_private_document.sql","0006_backup_repository.sql"];
+ const nextMigration="0007_backup_grant_lifecycle.sql";
+ await mkdir(migrationsDir);
+ const copyMigration=name=>copyFile(path.join(backend,"migrations",name),path.join(migrationsDir,name));
+ for(const name of oldMigrations)await copyMigration(name);
+ const local=async args=>(await execute(wrangler,[...args,"--local","--config",storageConfig,"--persist-to",persist],{cwd:tmp,env,timeout:30000,maxBuffer:1024*1024})).stdout;
+ const migrate=()=>local(["d1","migrations","apply","DB"]);
+ const query=async sql=>{
+  const result=JSON.parse(await local(["d1","execute","DB","--json","--command",sql]));
+  assert.ok(result.every(x=>x.success));
+  return result.map(x=>x.results);
+ };
+ const tables=["media","media_migrations","private_document","backup_object","backup_request_budget"];
+ const snapshot=()=>query(tables.map(t=>"SELECT * FROM "+t+" ORDER BY rowid").join(";"));
+ const schema=async()=>(await query("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name"))[0];
+ const journal=async()=>(await query("SELECT name FROM d1_migrations ORDER BY id"))[0].map(x=>x.name);
+ await migrate();
+ assert.deepEqual(await journal(),oldMigrations);
+ await local(["d1","execute","DB","--file",path.join(backend,"test","fixtures","backup-grant-brownfield.sql")]);
+ const before=await snapshot(),schemaBefore=await schema();
+ assert.deepEqual(before.map(rows=>rows.length),[1,1,1,5,2]);
+ assert.ok(!schemaBefore.some(x=>x.name==="backup_grant"));
+ await copyMigration(nextMigration);
+ await migrate();
+ assert.deepEqual(await journal(),[...oldMigrations,nextMigration]);
+ assert.deepEqual(await snapshot(),before);
+ const afterSchema=await schema();
+ assert.deepEqual(afterSchema.filter(x=>schemaBefore.some(old=>old.name===x.name)),schemaBefore);
+ const empty=await query("SELECT count(*) AS n FROM backup_grant; SELECT count(*) AS n FROM backup_grant_audit");
+ assert.deepEqual(empty,[[{n:0}],[{n:0}]]);
+ await migrate();
+ assert.deepEqual(await journal(),[...oldMigrations,nextMigration]);
+ assert.deepEqual(await snapshot(),before);
+ assert.deepEqual(await schema(),afterSchema);
+ assert.deepEqual(await query("SELECT count(*) AS n FROM backup_grant; SELECT count(*) AS n FROM backup_grant_audit"),empty);
+ console.log(JSON.stringify({probe:"backup-grant-brownfield-d1-local",status:"PASS",historicalTables:5,historicalRows:10,appliedMigrations:7,grantRows:0,auditRows:0,rerunNoDrift:true,productionApproved:false}));
  // Fixed synthetic probes, no pass-through of caller-selected URL or method.
  await writeFile(consumer,`
  export default {async fetch(request,env){
@@ -56,7 +97,7 @@ try{
  }),{mode:0o600});
  const p=await port(),origin="http://127.0.0.1:"+p;
  child=spawn(wrangler,["dev","--local","--config",consumerConfig,"--config",storageConfig,
-  "--persist-to",path.join(tmp,"state"),"--ip","127.0.0.1","--port",String(p)],{
+  "--persist-to",persist,"--ip","127.0.0.1","--port",String(p)],{
   cwd:tmp,env,stdio:["ignore","pipe","pipe"],detached:process.platform!=="win32"});
  let spawnFailed=false;child.once("error",()=>{spawnFailed=true;});
  for(const stream of [child.stdout,child.stderr])stream.on("data",b=>{tail=(tail+b.toString()).slice(-6000);});
