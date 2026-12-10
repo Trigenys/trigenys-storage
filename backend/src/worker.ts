@@ -20,6 +20,8 @@ export interface Env {
   MEDIA_BUCKET: BucketBinding;
   DB: DatabaseBinding;
   TENANT_CONFIG_JSON?: string;
+  /** Non-secret per-tenant policies; each tenant's secret is its own Worker secret TENANT_SECRET_<NAME>. */
+  TENANTS_JSON?: string;
   BACKUP_REPOSITORIES_ENABLED?: string;
   /** Independent backup grants; never overwrite the existing media tenant secret map. */
   BACKUP_REPOSITORIES_JSON?: string;
@@ -90,8 +92,23 @@ function parseTenantMap(raw: string | undefined): Record<string, Tenant> {
     return data as Record<string, Tenant>;
   } catch { return {}; }
 }
+/** Per-tenant secrets: policy in TENANTS_JSON, secret in its own binding (name "a-b" → TENANT_SECRET_A_B). */
+export function isolatedTenants(env: Env): Record<string, Tenant> {
+  const bindings = env as unknown as Record<string, unknown>;
+  const out: Record<string, Tenant> = {};
+  for (const [name, policy] of Object.entries(parseTenantMap(env.TENANTS_JSON))) {
+    if (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) || !policy || typeof policy !== "object" || "secret" in policy) continue;
+    const secret = bindings["TENANT_SECRET_" + name.toUpperCase().replaceAll("-", "_")];
+    if (typeof secret === "string" && secret.length >= 32) out[name] = { ...policy, secret };
+  }
+  return out;
+}
+/** Tenants authenticated by a server secret. The historical map always wins on a name clash. */
+function trustedTenants(env: Env): Record<string, Tenant> {
+  return { ...isolatedTenants(env), ...parseTenantMap(env.TENANT_CONFIG_JSON) };
+}
 function tenants(env: Env): Record<string, Tenant> {
-  const secretTenants = parseTenantMap(env.TENANT_CONFIG_JSON);
+  const secretTenants = trustedTenants(env);
   const merged: Record<string, Tenant> = { ...secretTenants };
   // Public entries never carry a secret and never override a secret-configured tenant.
   for (const [name, tenant] of Object.entries(parseTenantMap(env.END_USER_TENANTS_JSON))) {
@@ -367,7 +384,7 @@ export default {
   async fetch(request: Request,env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/v1/tenants/") || url.pathname.startsWith("/v1/private/")) {
-      return signedImages(request, env, { tenantMap: parseTenantMap(env.TENANT_CONFIG_JSON), equalSecrets, hmac, readLimited, isWebP });
+      return signedImages(request, env, { tenantMap: trustedTenants(env), equalSecrets, hmac, readLimited, isWebP });
     }
     if (url.pathname.startsWith("/v1/backup-repositories/")) return backupRepositories(request,env,equalSecrets);
     if (url.pathname.startsWith("/v1/private-documents/")) return privateDocuments(request,env,{equalSecrets});

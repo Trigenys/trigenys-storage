@@ -126,6 +126,14 @@ See [ST-02 private document contract](docs/private-documents-v1.md). Separate se
 
 Additive candidate: migration `0011_private_image_object.sql` creates a separate registry with epoch-second `expires_at`; 0005 is already allocated to private documents and 0006–0010 are in use. No changes to legacy media rows, Firebase auth, WebP upload intents (180 seconds), variants or immutable public delivery. Private objects never appear in `/v1/media`. R2 remains private.
 
+### Per-tenant secrets (additive, preferred for new clients)
+
+New server-side clients do **not** edit `TENANT_CONFIG_JSON` (an unreadable secret: rewriting it would wipe the existing tenants). Instead:
+
+- the **non-secret policy** lives in the `TENANTS_JSON` var of `wrangler.production.jsonc` (reviewable in a PR): `{"charts":{"allowedContentTypes":["image/png"],"maxBytes":2097152,"objectTtlSeconds":691200,"signedUrlTtlSeconds":604800}}`;
+- the **secret** is its own Worker secret `TENANT_SECRET_<NAME>` (name upper-cased, `-` → `_`, 32+ characters): `npx wrangler secret put TENANT_SECRET_CHARTS -c wrangler.production.jsonc`. Rotate or revoke one tenant without touching the others.
+- a policy entry without a matching 32+ character secret binding, or carrying an inline `secret`, is ignored (never a tenant). `TENANT_CONFIG_JSON` always wins on a name clash, so existing tenants are unchanged.
+
 Trusted backend only; no browser upload token or CORS. Authenticate PUT and signed-URL issuance with the existing server-only `X-Tenant-Secret` from `TENANT_CONFIG_JSON`. Example configuration shape (not a credential):
 
 ```json
